@@ -952,14 +952,12 @@ bool LLM::Impl::Init(LLMAttrType attr)
 
 void LLM::Impl::Deinit()
 {
+    if (deinited_) return;
+    deinited_ = true;
+    decode_io_share_end(); // never let deinit() see a buffer shared across layers
 #ifndef USE_AXCL
     // Drop write-site flush mappings before their CMM blocks are freed.
     CmmFlushRegistry::instance().clear_all();
-#endif
-    if (deinited_) return;
-    deinited_ = true;
-#ifdef USE_AXCL
-    decode_io_share_end(); // never let deinit() see a buffer shared across layers
 #endif
     for (size_t i = 0; i < llama_layers.size(); i++) llama_layers[i].layer.deinit();
     llama_post.deinit();

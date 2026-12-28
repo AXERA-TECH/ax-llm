@@ -343,6 +343,21 @@ private:
     {
         return axclrtEngineExecuteAsync(modelId, contextId, group, io, stream);
     }
+    // 40. axclrtCreateStream
+    axclError axclrtCreateStream_func(axclrtStream *stream)
+    {
+        return axclrtCreateStream(stream);
+    }
+    // 41. axclrtDestroyStream
+    axclError axclrtDestroyStream_func(axclrtStream stream)
+    {
+        return axclrtDestroyStream(stream);
+    }
+    // 42. axclrtSynchronizeStream
+    axclError axclrtSynchronizeStream_func(axclrtStream stream)
+    {
+        return axclrtSynchronizeStream(stream);
+    }
 
 public:
     AXCLWorker() : stop_flag(false)
@@ -633,6 +648,21 @@ public:
     axclError axclEngineExecuteAsync(uint64_t modelId, uint64_t contextId, uint32_t group, axclrtEngineIO io, axclrtStream stream)
     {
         auto future_result = addTaskWithResult(&AXCLWorker::axclrtEngineExecuteAsync_func, this, modelId, contextId, group, io, stream);
+        return future_result.get();
+    }
+    axclError axclCreateStream(axclrtStream *stream)
+    {
+        auto future_result = addTaskWithResult(&AXCLWorker::axclrtCreateStream_func, this, stream);
+        return future_result.get();
+    }
+    axclError axclDestroyStream(axclrtStream stream)
+    {
+        auto future_result = addTaskWithResult(&AXCLWorker::axclrtDestroyStream_func, this, stream);
+        return future_result.get();
+    }
+    axclError axclSynchronizeStream(axclrtStream stream)
+    {
+        auto future_result = addTaskWithResult(&AXCLWorker::axclrtSynchronizeStream_func, this, stream);
         return future_result.get();
     }
 };

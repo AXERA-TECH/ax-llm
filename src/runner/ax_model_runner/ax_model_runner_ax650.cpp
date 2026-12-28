@@ -673,6 +673,65 @@ void ax_runner_ax650::deinit()
     map_group_output_tensors.clear();
 }
 
+int ax_runner_ax650::set_input(int grpid, int idx, unsigned long long phy_addr, unsigned long size, void *vir_addr)
+{
+    if (!m_handle || grpid < 0 || grpid >= (int)m_handle->io_data.size() || grpid >= (int)mgroup_input_tensors.size())
+        return -1;
+    auto &io = m_handle->io_data[(size_t)grpid];
+    if (!io.pInputs || idx < 0 || idx >= (int)io.nInputSize || idx >= (int)mgroup_input_tensors[(size_t)grpid].size())
+        return -1;
+    auto &input = mgroup_input_tensors[(size_t)grpid][(size_t)idx];
+    if (size < (unsigned long)input.nSize)
+    {
+        ALOGE("set_input size %lu < %d", size, input.nSize);
+        return -1;
+    }
+
+    io.pInputs[idx].phyAddr = (AX_U64)phy_addr;
+    io.pInputs[idx].pVirAddr = vir_addr;
+    io.pInputs[idx].nSize = (AX_U32)size;
+
+    input.phyAddr = phy_addr;
+    input.pVirAddr = vir_addr;
+    if (grpid == 0)
+    {
+        if ((size_t)idx < minput_tensors.size())
+        {
+            minput_tensors[(size_t)idx].phyAddr = phy_addr;
+            minput_tensors[(size_t)idx].pVirAddr = vir_addr;
+        }
+        auto it = map_input_tensors.find(input.sName);
+        if (it != map_input_tensors.end())
+        {
+            it->second.phyAddr = phy_addr;
+            it->second.pVirAddr = vir_addr;
+        }
+    }
+    return 0;
+}
+
+int ax_runner_ax650::set_output(int grpid, int idx, unsigned long long phy_addr, unsigned long size, void *vir_addr)
+{
+    if (!m_handle || grpid < 0 || grpid >= (int)m_handle->io_data.size() || grpid >= (int)mgroup_output_tensors.size())
+        return -1;
+    auto &io = m_handle->io_data[(size_t)grpid];
+    if (!io.pOutputs || idx < 0 || idx >= (int)io.nOutputSize || idx >= (int)mgroup_output_tensors[(size_t)grpid].size())
+        return -1;
+    const auto &output = mgroup_output_tensors[(size_t)grpid][(size_t)idx];
+    if (size < (unsigned long)output.nSize)
+    {
+        ALOGE("set_output size %lu < %d", size, output.nSize);
+        return -1;
+    }
+
+    // Rebind only the live IO descriptor; keep mgroup_output_tensors untouched
+    // so callers can always restore the original engine-owned output buffer.
+    io.pOutputs[idx].phyAddr = (AX_U64)phy_addr;
+    io.pOutputs[idx].pVirAddr = vir_addr;
+    io.pOutputs[idx].nSize = (AX_U32)size;
+    return 0;
+}
+
 int ax_runner_ax650::inference()
 {
     if (!has_handle_loaded())
@@ -681,11 +740,14 @@ int ax_runner_ax650::inference()
     const bool force_runsync = std::getenv("AXLLM_AX650_FORCE_RUNSYNC") != nullptr;
     if (_auto_sync_before_inference)
     {
-        for (size_t i = 0; i < get_num_inputs(); i++)
+        auto &io = m_handle->io_data[0];
+        for (size_t i = 0; i < get_num_inputs() && io.pInputs && i < io.nInputSize; i++)
         {
             auto &tensor = get_input(i);
             if (is_sync_skip_input(tensor.sName)) continue; // flushed at write site (cmm_flush_registry)
-            int sync_ret = AX_SYS_MflushCache(tensor.phyAddr, tensor.pVirAddr, tensor.nSize);
+            const auto &buf = io.pInputs[i];
+            if (!buf.pVirAddr || buf.nSize == 0) continue;
+            int sync_ret = AX_SYS_MflushCache(buf.phyAddr, buf.pVirAddr, buf.nSize);
             if (sync_ret != 0)
             {
                 ALOGE("AX_SYS_MflushCache(input[%zu]) failed: 0x%x", i, sync_ret);
@@ -727,10 +789,12 @@ int ax_runner_ax650::inference()
 
     if (_auto_sync_after_inference)
     {
-        for (size_t i = 0; i < get_num_outputs(); i++)
+        auto &io = m_handle->io_data[0];
+        for (size_t i = 0; i < get_num_outputs() && io.pOutputs && i < io.nOutputSize; i++)
         {
-            auto &tensor = get_output(i);
-            int sync_ret = AX_SYS_MinvalidateCache(tensor.phyAddr, tensor.pVirAddr, tensor.nSize);
+            const auto &buf = io.pOutputs[i];
+            if (!buf.pVirAddr || buf.nSize == 0) continue;
+            int sync_ret = AX_SYS_MinvalidateCache(buf.phyAddr, buf.pVirAddr, buf.nSize);
             if (sync_ret != 0)
             {
                 ALOGE("AX_SYS_MinvalidateCache(output[%zu]) failed: 0x%x", i, sync_ret);
@@ -783,11 +847,14 @@ int ax_runner_ax650::inference(int grpid)
 
     if (_auto_sync_before_inference)
     {
-        for (size_t i = 0; i < mgroup_input_tensors[grpid].size(); i++)
+        auto &io = m_handle->io_data[(size_t)grpid];
+        for (size_t i = 0; i < mgroup_input_tensors[grpid].size() && io.pInputs && i < io.nInputSize; i++)
         {
             auto &tensor = mgroup_input_tensors[grpid][i];
             if (is_sync_skip_input(tensor.sName)) continue; // flushed at write site (cmm_flush_registry)
-            int sync_ret = AX_SYS_MflushCache(tensor.phyAddr, tensor.pVirAddr, tensor.nSize);
+            const auto &buf = io.pInputs[i];
+            if (!buf.pVirAddr || buf.nSize == 0) continue;
+            int sync_ret = AX_SYS_MflushCache(buf.phyAddr, buf.pVirAddr, buf.nSize);
             if (sync_ret != 0)
             {
                 ALOGE("AX_SYS_MflushCache(group=%d input[%zu]) failed: 0x%x", grpid, i, sync_ret);
@@ -831,10 +898,12 @@ int ax_runner_ax650::inference(int grpid)
 
     if (_auto_sync_after_inference)
     {
-        for (size_t i = 0; i < mgroup_output_tensors[grpid].size(); i++)
+        auto &io = m_handle->io_data[(size_t)grpid];
+        for (size_t i = 0; i < mgroup_output_tensors[grpid].size() && io.pOutputs && i < io.nOutputSize; i++)
         {
-            auto &tensor = mgroup_output_tensors[grpid][i];
-            int sync_ret = AX_SYS_MinvalidateCache(tensor.phyAddr, tensor.pVirAddr, tensor.nSize);
+            const auto &buf = io.pOutputs[i];
+            if (!buf.pVirAddr || buf.nSize == 0) continue;
+            int sync_ret = AX_SYS_MinvalidateCache(buf.phyAddr, buf.pVirAddr, buf.nSize);
             if (sync_ret != 0)
             {
                 ALOGE("AX_SYS_MinvalidateCache(group=%d output[%zu]) failed: 0x%x", grpid, i, sync_ret);

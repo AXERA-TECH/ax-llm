@@ -720,11 +720,11 @@ void ax_runner_axcl::deinit()
 int ax_runner_axcl::get_algo_width() { return -1; }
 int ax_runner_axcl::get_algo_height() { return -1; }
 
-int ax_runner_axcl::set_input(int grpid, int idx, unsigned long long int phy_addr, unsigned long size)
+int ax_runner_axcl::set_input(int grpid, int idx, unsigned long long int phy_addr, unsigned long size, void * /*vir_addr*/)
 {
-    if (size < get_input(grpid, idx).nSize)
+    if (size < (unsigned long)get_input(grpid, idx).nSize)
     {
-        ALOGE("set_input size %ld < %d", size, get_input(grpid, idx).nSize);
+        ALOGE("set_input size %lu < %d", size, get_input(grpid, idx).nSize);
         return -1;
     }
 
@@ -736,9 +736,17 @@ int ax_runner_axcl::set_input(int grpid, int idx, unsigned long long int phy_add
     }
     auto &input = mgroup_input_tensors[grpid][idx];
     input.phyAddr = phy_addr;
+    if (grpid == 0)
+    {
+        if ((size_t)idx < minput_tensors.size())
+            minput_tensors[(size_t)idx].phyAddr = phy_addr;
+        auto it = map_input_tensors.find(input.sName);
+        if (it != map_input_tensors.end())
+            it->second.phyAddr = phy_addr;
+    }
     return ret;
 }
-int ax_runner_axcl::set_output(int grpid, int idx, unsigned long long int phy_addr, unsigned long size)
+int ax_runner_axcl::set_output(int grpid, int idx, unsigned long long int phy_addr, unsigned long size, void * /*vir_addr*/)
 {
     if (size < get_output(grpid, idx).nSize)
     {
@@ -801,6 +809,21 @@ int ax_runner_axcl::inference(int grpid)
         for (size_t i = 0; i < mgroup_output_tensors[grpid].size(); i++)
             axcl_Memcpy(mgroup_output_tensors[grpid][i].pVirAddr, (void *)mgroup_output_tensors[grpid][i].phyAddr, mgroup_output_tensors[grpid][i].nSize, AXCL_MEMCPY_DEVICE_TO_HOST, dev_id);
 
+    return 0;
+}
+
+int ax_runner_axcl::inference_async(int grpid, void *stream)
+{
+    if (!has_handle_loaded())
+        return -1;
+    if (!stream)
+        return inference(grpid);
+    auto ret = axcl_EngineExecuteAsync(m_handle->handle, m_handle->context, grpid, m_handle->ios[grpid], (axclrtStream)stream, dev_id);
+    if (ret != 0)
+    {
+        ALOGE("AX_ENGINE_ExecuteAsync ret=%d", ret);
+        return ret;
+    }
     return 0;
 }
 

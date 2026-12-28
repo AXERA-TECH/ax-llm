@@ -217,8 +217,24 @@ public:
         throw std::runtime_error("output tensor not found in group: " + name);
     }
 
+    virtual int set_input(int grpid, int idx, unsigned long long phy_addr, unsigned long size, void *vir_addr = nullptr)
+    {
+        (void)grpid; (void)idx; (void)phy_addr; (void)size; (void)vir_addr;
+        return -1;
+    }
+    virtual int set_output(int grpid, int idx, unsigned long long phy_addr, unsigned long size, void *vir_addr = nullptr)
+    {
+        (void)grpid; (void)idx; (void)phy_addr; (void)size; (void)vir_addr;
+        return -1;
+    }
+
     virtual int inference() = 0;
     virtual int inference(int grpid) = 0;
+    virtual int inference_async(int grpid, void *stream)
+    {
+        (void)stream;
+        return inference(grpid);
+    }
 
     // ---- Multi-slot KV cache API (device mode) ----
     // Phase 1: locate the slottable KV tensors (K_cache/V_cache), record slot 0
