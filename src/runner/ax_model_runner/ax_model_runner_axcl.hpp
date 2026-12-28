@@ -25,8 +25,8 @@ public:
     int get_algo_height() override;
     ax_color_space_e get_color_space() override;
 
-    int set_input(int grpid, int idx, unsigned long long int phy_addr, unsigned long size);
-    int set_output(int grpid, int idx, unsigned long long int phy_addr, unsigned long size);
+    int set_input(int grpid, int idx, unsigned long long int phy_addr, unsigned long size, void *vir_addr = nullptr) override;
+    int set_output(int grpid, int idx, unsigned long long int phy_addr, unsigned long size, void *vir_addr = nullptr) override;
 
     int set_input(int grpid, std::string name, unsigned long long int phy_addr, unsigned long size);
     int set_output(int grpid, std::string name, unsigned long long int phy_addr, unsigned long size);
@@ -34,6 +34,7 @@ public:
     // int inference(ax_image_t *pstFrame) override;
     int inference() override;
     int inference(int grpid) override;
+    int inference_async(int grpid, void *stream) override;
 
     size_t kv_cache_slots_prepare() override;
     int kv_cache_slots_alloc(int num_slots) override;

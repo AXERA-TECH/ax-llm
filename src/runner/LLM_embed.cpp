@@ -201,12 +201,8 @@ bool LLM::Impl::EmbedTokens(const std::vector<int> &token_ids, std::vector<float
             lyr.layer.inference(layer_prefill_grpid);
 
             // KV cache update
-            const auto &in_k  = lyr.layer.get_input(layer_prefill_grpid, "K_cache");
-            const auto &in_v  = lyr.layer.get_input(layer_prefill_grpid, "V_cache");
             if (is_linear_layer(m))
             {
-                (void)in_k;
-                (void)in_v;
                 if (!sync_linear_input_state_from_group(m, lyr.layer, layer_prefill_grpid, devid, true))
                 {
                     ALOGE("embedding linear state sync failed: layer=%d gid=%d", m, layer_prefill_grpid);
@@ -216,13 +212,18 @@ bool LLM::Impl::EmbedTokens(const std::vector<int> &token_ids, std::vector<float
             }
             else
             {
-                const auto &out_k = lyr.layer.get_output(layer_prefill_grpid, "K_cache_out");
-                const auto &out_v = lyr.layer.get_output(layer_prefill_grpid, "V_cache_out");
                 const int layer_kv = kv_cache_size_for_layer(m);
                 const size_t layer_kv_off = (size_t)history_len * (size_t)layer_kv;
                 const size_t layer_kv_sz = (size_t)input_num_token * (size_t)layer_kv * sizeof(unsigned short);
-                llm_d2d((unsigned short *)LLM_WADDR(in_k) + layer_kv_off, LLM_RADDR(out_k), layer_kv_sz, devid);
-                llm_d2d((unsigned short *)LLM_WADDR(in_v) + layer_kv_off, LLM_RADDR(out_v), layer_kv_sz, devid);
+                for (int sub = 0; sub < sub_layers_; ++sub)
+                {
+                    const auto &in_k  = lyr.layer.get_input(layer_prefill_grpid, kv_in_k_name(sub));
+                    const auto &in_v  = lyr.layer.get_input(layer_prefill_grpid, kv_in_v_name(sub));
+                    const auto &out_k = lyr.layer.get_output(layer_prefill_grpid, kv_out_k_name(sub));
+                    const auto &out_v = lyr.layer.get_output(layer_prefill_grpid, kv_out_v_name(sub));
+                    llm_d2d((unsigned short *)LLM_WADDR(in_k) + layer_kv_off, LLM_RADDR(out_k), layer_kv_sz, devid);
+                    llm_d2d((unsigned short *)LLM_WADDR(in_v) + layer_kv_off, LLM_RADDR(out_v), layer_kv_sz, devid);
+                }
             }
 
             // output -> embed_tmp for next layer

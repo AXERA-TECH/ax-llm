@@ -24,6 +24,9 @@ public:
     int load_handle_reuse_io(const char *model_file, int devid = -1);
     void unload_handle_keep_io();
 
+    int set_input(int grpid, int idx, unsigned long long phy_addr, unsigned long size, void *vir_addr = nullptr) override;
+    int set_output(int grpid, int idx, unsigned long long phy_addr, unsigned long size, void *vir_addr = nullptr) override;
+
     int inference() override;
     int inference(int grpid) override;
 

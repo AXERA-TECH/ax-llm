@@ -437,3 +437,27 @@ axclError axcl_EngineExecuteAsync(uint64_t modelId, uint64_t contextId, uint32_t
     }
     return g_devices[devid]->axclEngineExecuteAsync(modelId, contextId, group, io, stream);
 }
+axclError axcl_CreateStream(axclrtStream *stream, int devid)
+{
+    if (!axcl_contains(devid))
+    {
+        ALOGE("AXCL device %d not inited\n", devid);
+    }
+    return g_devices[devid]->axclCreateStream(stream);
+}
+axclError axcl_DestroyStream(axclrtStream stream, int devid)
+{
+    if (!axcl_contains(devid))
+    {
+        ALOGE("AXCL device %d not inited\n", devid);
+    }
+    return g_devices[devid]->axclDestroyStream(stream);
+}
+axclError axcl_SynchronizeStream(axclrtStream stream, int devid)
+{
+    if (!axcl_contains(devid))
+    {
+        ALOGE("AXCL device %d not inited\n", devid);
+    }
+    return g_devices[devid]->axclSynchronizeStream(stream);
+}

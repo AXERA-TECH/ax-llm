@@ -61,6 +61,9 @@ extern "C"
     axclError axcl_EngineCreateContext(uint64_t modelId, uint64_t *contextId, int devid);
     axclError axcl_EngineExecute(uint64_t modelId, uint64_t contextId, uint32_t group, axclrtEngineIO io, int devid);
     axclError axcl_EngineExecuteAsync(uint64_t modelId, uint64_t contextId, uint32_t group, axclrtEngineIO io, axclrtStream stream, int devid);
+    axclError axcl_CreateStream(axclrtStream *stream, int devid);
+    axclError axcl_DestroyStream(axclrtStream stream, int devid);
+    axclError axcl_SynchronizeStream(axclrtStream stream, int devid);
 #ifdef __cplusplus
 }
 #endif

@@ -221,7 +221,7 @@ int ax_runner_axcl::sub_init()
 
     // memset(&m_handle->io_datas[0], 0, sizeof(AXCL_IO_DATA_T) * group_count);
 
-    std::vector<std::string> skip_alloc_input_names = {"K_cache", "V_cache"};
+    std::vector<std::string> skip_alloc_input_names;
     // 1. 分配 IO 资源
     for (size_t grpid = 0; grpid < group_count; grpid++)
     {
@@ -231,6 +231,14 @@ int ax_runner_axcl::sub_init()
         if (grpid == 0)
         {
             ret = prepare_io_with_alloc(grpid, m_handle->io_info, m_handle->ios[grpid], mgroup_input_tensors[grpid], mgroup_output_tensors[grpid], dev_id);
+            if (ret == 0)
+            {
+                for (const auto &t : mgroup_input_tensors[0])
+                {
+                    if (is_kv_cache_tensor_name(t.sName))
+                        skip_alloc_input_names.push_back(t.sName);
+                }
+            }
         }
         else if (grpid == group_count - 1)
         {
@@ -244,19 +252,19 @@ int ax_runner_axcl::sub_init()
             return ret;
     }
 
-    // Ensure K_cache/V_cache buffers are large enough for the maximum group.
-    // We share KV buffers across shape groups to save memory, but some models
-    // (e.g. multi-decode 2k/4k/8k/16k) have different KV sizes per group.
-    // Group 0 might not be the largest, so allocate KV based on max required size.
+    // Ensure every K_cache[_j]/V_cache[_j] buffer is allocated independently and
+    // sized for the maximum shape group, without aliasing distinct sub-layers.
     {
-        size_t max_k_bytes = 0;
-        size_t max_v_bytes = 0;
+        std::map<std::string, size_t> max_kv_bytes;
         for (size_t grpid = 0; grpid < mgroup_input_tensors.size(); ++grpid)
         {
             for (const auto &t : mgroup_input_tensors[grpid])
             {
-                if (t.sName == "K_cache") max_k_bytes = std::max(max_k_bytes, (size_t)t.nSize);
-                else if (t.sName == "V_cache") max_v_bytes = std::max(max_v_bytes, (size_t)t.nSize);
+                if (is_kv_cache_tensor_name(t.sName))
+                {
+                    auto &cur = max_kv_bytes[t.sName];
+                    cur = std::max(cur, (size_t)t.nSize);
+                }
             }
         }
 
@@ -300,14 +308,16 @@ int ax_runner_axcl::sub_init()
             return 0;
         };
 
-        // Realloc in group 0 if needed (others will alias to group 0 later).
-        int ret = realloc_kv_if_needed("K_cache", max_k_bytes);
-        if (ret != 0) return ret;
-        ret = realloc_kv_if_needed("V_cache", max_v_bytes);
-        if (ret != 0) return ret;
+        // Realloc each K_cache[_j]/V_cache[_j] independently in group 0; other
+        // groups alias by exact tensor name below.
+        for (const auto &kv : max_kv_bytes)
+        {
+            int ret = realloc_kv_if_needed(kv.first.c_str(), kv.second);
+            if (ret != 0) return ret;
+        }
     }
 
-    if (group_count > 2)
+    if (group_count > 1)
     {
         auto &first_input = mgroup_input_tensors[0];
         auto &last_input = mgroup_input_tensors[group_count - 1];
@@ -322,6 +332,7 @@ int ax_runner_axcl::sub_init()
                     {
                         last_input[i].phyAddr = first_input[j].phyAddr;
                         last_input[i].pVirAddr = first_input[j].pVirAddr;
+                        break;
                     }
                 }
             }
@@ -330,21 +341,47 @@ int ax_runner_axcl::sub_init()
         for (size_t grpid = 1; grpid < group_count - 1; grpid++)
         {
             auto &input = mgroup_input_tensors[grpid];
-
-            // 安全检查：确保维度匹配再拷贝
-            size_t min_inputs = std::min(input.size(), last_input.size());
-            for (size_t i = 0; i < min_inputs; i++)
+            for (size_t i = 0; i < input.size(); i++)
             {
-                input[i].phyAddr = last_input[i].phyAddr;
-                input[i].pVirAddr = last_input[i].pVirAddr;
+                if (i < last_input.size() && input[i].sName == last_input[i].sName)
+                {
+                    input[i].phyAddr = last_input[i].phyAddr;
+                    input[i].pVirAddr = last_input[i].pVirAddr;
+                }
+                else
+                {
+                    for (size_t j = 0; j < last_input.size(); ++j)
+                    {
+                        if (last_input[j].sName == input[i].sName)
+                        {
+                            input[i].phyAddr = last_input[j].phyAddr;
+                            input[i].pVirAddr = last_input[j].pVirAddr;
+                            break;
+                        }
+                    }
+                }
             }
 
             auto &output = mgroup_output_tensors[grpid];
-            size_t min_outputs = std::min(output.size(), last_output.size());
-            for (size_t i = 0; i < min_outputs; i++)
+            for (size_t i = 0; i < output.size(); i++)
             {
-                output[i].phyAddr = last_output[i].phyAddr;
-                output[i].pVirAddr = last_output[i].pVirAddr;
+                if (i < last_output.size() && output[i].sName == last_output[i].sName)
+                {
+                    output[i].phyAddr = last_output[i].phyAddr;
+                    output[i].pVirAddr = last_output[i].pVirAddr;
+                }
+                else
+                {
+                    for (size_t j = 0; j < last_output.size(); ++j)
+                    {
+                        if (last_output[j].sName == output[i].sName)
+                        {
+                            output[i].phyAddr = last_output[j].phyAddr;
+                            output[i].pVirAddr = last_output[j].pVirAddr;
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -683,11 +720,11 @@ void ax_runner_axcl::deinit()
 int ax_runner_axcl::get_algo_width() { return -1; }
 int ax_runner_axcl::get_algo_height() { return -1; }
 
-int ax_runner_axcl::set_input(int grpid, int idx, unsigned long long int phy_addr, unsigned long size)
+int ax_runner_axcl::set_input(int grpid, int idx, unsigned long long int phy_addr, unsigned long size, void * /*vir_addr*/)
 {
-    if (size < get_input(grpid, idx).nSize)
+    if (size < (unsigned long)get_input(grpid, idx).nSize)
     {
-        ALOGE("set_input size %ld < %d", size, get_input(grpid, idx).nSize);
+        ALOGE("set_input size %lu < %d", size, get_input(grpid, idx).nSize);
         return -1;
     }
 
@@ -699,9 +736,17 @@ int ax_runner_axcl::set_input(int grpid, int idx, unsigned long long int phy_add
     }
     auto &input = mgroup_input_tensors[grpid][idx];
     input.phyAddr = phy_addr;
+    if (grpid == 0)
+    {
+        if ((size_t)idx < minput_tensors.size())
+            minput_tensors[(size_t)idx].phyAddr = phy_addr;
+        auto it = map_input_tensors.find(input.sName);
+        if (it != map_input_tensors.end())
+            it->second.phyAddr = phy_addr;
+    }
     return ret;
 }
-int ax_runner_axcl::set_output(int grpid, int idx, unsigned long long int phy_addr, unsigned long size)
+int ax_runner_axcl::set_output(int grpid, int idx, unsigned long long int phy_addr, unsigned long size, void * /*vir_addr*/)
 {
     if (size < get_output(grpid, idx).nSize)
     {
@@ -767,6 +812,21 @@ int ax_runner_axcl::inference(int grpid)
     return 0;
 }
 
+int ax_runner_axcl::inference_async(int grpid, void *stream)
+{
+    if (!has_handle_loaded())
+        return -1;
+    if (!stream)
+        return inference(grpid);
+    auto ret = axcl_EngineExecuteAsync(m_handle->handle, m_handle->context, grpid, m_handle->ios[grpid], (axclrtStream)stream, dev_id);
+    if (ret != 0)
+    {
+        ALOGE("AX_ENGINE_ExecuteAsync ret=%d", ret);
+        return ret;
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Multi-slot KV cache (device-resident prefix cache)
 // ---------------------------------------------------------------------------
@@ -779,7 +839,12 @@ size_t ax_runner_axcl::kv_cache_slots_prepare()
         return 0;
 
     const int ngrp = (int)mgroup_input_tensors.size();
-    const std::vector<std::string> kv_names = {"K_cache", "V_cache"};
+    std::vector<std::string> kv_names;
+    for (const auto &t : mgroup_input_tensors[0])
+    {
+        if (is_kv_cache_tensor_name(t.sName))
+            kv_names.push_back(t.sName);
+    }
     size_t per_slot_bytes = 0;
     for (const auto &name : kv_names)
     {

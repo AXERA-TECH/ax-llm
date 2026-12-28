@@ -168,7 +168,7 @@ bool LLM::Impl::init_groups_from_model(ax_runner_t &ref_layer)
         {
             try
             {
-                const auto &t_k = ref_layer.get_input(gid, "K_cache");
+                const auto &t_k = ref_layer.get_input(gid, kv_in_k_name(0));
                 const size_t denom = (size_t)_attr.kv_cache_size * sizeof(unsigned short);
                 if (denom > 0) cap = (int)((size_t)t_k.nSize / denom);
             }
@@ -212,7 +212,7 @@ bool LLM::Impl::init_groups_from_model(ax_runner_t &ref_layer)
             {
                 try
                 {
-                    const auto &t_k = ref_layer.get_input(gid, "K_cache");
+                    const auto &t_k = ref_layer.get_input(gid, kv_in_k_name(0));
                     const size_t denom = (size_t)_attr.kv_cache_size * sizeof(unsigned short);
                     if (denom > 0) decode_cap = (int)((size_t)t_k.nSize / denom);
                 }
@@ -248,7 +248,7 @@ bool LLM::Impl::init_groups_from_model(ax_runner_t &ref_layer)
         }
         try
         {
-            const auto &t_k = ref_layer.get_input(gid, "K_cache");
+            const auto &t_k = ref_layer.get_input(gid, kv_in_k_name(0));
             if (t_k.vShape.size() >= 2)
             {
                 symbolic_cap = (int)t_k.vShape[1];
@@ -315,8 +315,8 @@ bool LLM::Impl::init_groups_from_model(ax_runner_t &ref_layer)
         try
         {
             const auto &t_mask = ref_layer.get_input(gid, "mask");
-            const auto &t_k = ref_layer.get_input(gid, "K_cache");
-            const auto &t_v = ref_layer.get_input(gid, "V_cache");
+            const auto &t_k = ref_layer.get_input(gid, kv_in_k_name(0));
+            const auto &t_v = ref_layer.get_input(gid, kv_in_v_name(0));
             ALOGD("decode gid=%d cap=%d mask=%s(%zuB) K_cache=%s(%zuB) V_cache=%s(%zuB)",
                   gid,
                   cap,
@@ -337,8 +337,8 @@ bool LLM::Impl::init_groups_from_model(ax_runner_t &ref_layer)
         try
         {
             const auto &t_mask = ref_layer.get_input(gid, "mask");
-            const auto &t_k = ref_layer.get_input(gid, "K_cache");
-            const auto &t_v = ref_layer.get_input(gid, "V_cache");
+            const auto &t_k = ref_layer.get_input(gid, kv_in_k_name(0));
+            const auto &t_v = ref_layer.get_input(gid, kv_in_v_name(0));
             ALOGD("prefill gid=%d total_cap=%d history_cap=%d symbolic_cap=%d mask=%s(%zuB) K_cache=%s(%zuB) V_cache=%s(%zuB)",
                   gid,
                   info.total_cap,
@@ -799,8 +799,10 @@ bool LLM::Impl::Init(LLMAttrType attr)
         }
     }
 
-    // Decode fast path (on-chip): exclude the multi-MB K_cache/V_cache inputs
-    // from the per-inference full auto-flush. Their CPU writes all go through
+    detect_kv_sub_layers(llama_layers[(size_t)cache_ref_full_layer_idx].layer);
+
+    // Decode fast path (on-chip): exclude the multi-MB K_cache[_j]/V_cache[_j]
+    // inputs from the per-inference full auto-flush. Their CPU writes go through
     // llm_h2d/llm_d2d/llm_memset (LLMLayer.hpp), which clean exactly the bytes
     // written via CmmFlushRegistry; every other input keeps the full auto-flush.
     // AXLLM_LEGACY_FULL_SYNC=1 restores the historical flush-everything behavior.
@@ -810,11 +812,14 @@ bool LLM::Impl::Init(LLMAttrType attr)
         for (int i = 0; i < attr.axmodel_num; i++)
         {
             auto &lyr = llama_layers[i].layer;
-            lyr.set_sync_skip_input("K_cache");
-            lyr.set_sync_skip_input("V_cache");
+            for (int sub = 0; sub < sub_layers_; ++sub)
+            {
+                lyr.set_sync_skip_input(kv_in_k_name(sub));
+                lyr.set_sync_skip_input(kv_in_v_name(sub));
+            }
             for (const auto &grp : lyr.get_group_input_tensors())
                 for (const auto &t : grp)
-                    if (t.sName == "K_cache" || t.sName == "V_cache")
+                    if (is_kv_cache_tensor_name(t.sName))
                         reg.register_block(t.pVirAddr, t.phyAddr, (size_t)t.nSize);
         }
     }
@@ -822,10 +827,13 @@ bool LLM::Impl::Init(LLMAttrType attr)
     axllm::Logger::finish_inplace_line();
     {
         auto &ref_layer = llama_layers[(size_t)cache_ref_full_layer_idx].layer;
+#ifdef USE_AXCL
+        detect_kv_sub_layers(ref_layer);
+#endif
         _attr.max_token_len = ref_layer.get_input("mask").nSize / sizeof(unsigned short) - 1;
         ALOGI("max_token_len : %d", _attr.max_token_len);
-        _attr.kv_cache_size = ref_layer.get_output("K_cache_out").nSize / sizeof(unsigned short);
-        _attr.kv_cache_num  = ref_layer.get_input("K_cache").nSize / _attr.kv_cache_size / sizeof(unsigned short);
+        _attr.kv_cache_size = ref_layer.get_output(kv_out_k_name(0)).nSize / sizeof(unsigned short);
+        _attr.kv_cache_num  = ref_layer.get_input(kv_in_k_name(0)).nSize / _attr.kv_cache_size / sizeof(unsigned short);
         ALOGI("kv_cache_size : %d, kv_cache_num: %d", _attr.kv_cache_size, _attr.kv_cache_num);
         if (_attr.max_token_len > _attr.kv_cache_num) { ALOGE("max_token_len(%d) > kv_cache_num(%d)", _attr.max_token_len, _attr.kv_cache_num); return false; }
         if (!init_groups_from_model(ref_layer)) return false;
@@ -844,7 +852,7 @@ bool LLM::Impl::Init(LLMAttrType attr)
         for (int i = 0; i < _attr.axmodel_num; ++i)
         {
             const int layer_decode_grpid = decode_gid_for_layer(i, decode_grpid);
-            auto &layer_k = llama_layers[(size_t)i].layer.get_input(layer_decode_grpid, "K_cache");
+            auto &layer_k = llama_layers[(size_t)i].layer.get_input(layer_decode_grpid, kv_in_k_name(0));
             const int layer_kv_size = (int)(layer_k.nSize / sizeof(unsigned short) / std::max(1, _attr.kv_cache_num));
             if (layer_kv_size > 0)
                 layer_kv_cache_sizes[(size_t)i] = layer_kv_size;
@@ -944,14 +952,12 @@ bool LLM::Impl::Init(LLMAttrType attr)
 
 void LLM::Impl::Deinit()
 {
+    if (deinited_) return;
+    deinited_ = true;
+    decode_io_share_end(); // never let deinit() see a buffer shared across layers
 #ifndef USE_AXCL
     // Drop write-site flush mappings before their CMM blocks are freed.
     CmmFlushRegistry::instance().clear_all();
-#endif
-    if (deinited_) return;
-    deinited_ = true;
-#ifdef USE_AXCL
-    decode_io_share_end(); // never let deinit() see a buffer shared across layers
 #endif
     for (size_t i = 0; i < llama_layers.size(); i++) llama_layers[i].layer.deinit();
     llama_post.deinit();

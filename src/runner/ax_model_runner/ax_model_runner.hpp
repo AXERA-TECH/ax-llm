@@ -30,6 +30,30 @@ typedef struct
     void *pVirAddr;
 } ax_runner_tensor_t;
 
+// Match unindexed ("K_cache"/"V_cache") and packed multi-layer ("K_cache_0",
+// "V_cache_1", ...) KV-cache input tensor names. Output tensors such as
+// "K_cache_out" / "K_cache_out_0" do not match.
+inline bool is_kv_cache_tensor_name(const std::string &name)
+{
+    if (name == "K_cache" || name == "V_cache")
+        return true;
+    auto has_digits_after = [](const std::string &s, size_t prefix_len) {
+        if (s.size() <= prefix_len)
+            return false;
+        for (size_t i = prefix_len; i < s.size(); ++i)
+        {
+            if (s[i] < '0' || s[i] > '9')
+                return false;
+        }
+        return true;
+    };
+    if (name.rfind("K_cache_", 0) == 0 && has_digits_after(name, 8))
+        return true;
+    if (name.rfind("V_cache_", 0) == 0 && has_digits_after(name, 8))
+        return true;
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // ax_runner_base — 统一基类
 //
@@ -193,8 +217,24 @@ public:
         throw std::runtime_error("output tensor not found in group: " + name);
     }
 
+    virtual int set_input(int grpid, int idx, unsigned long long phy_addr, unsigned long size, void *vir_addr = nullptr)
+    {
+        (void)grpid; (void)idx; (void)phy_addr; (void)size; (void)vir_addr;
+        return -1;
+    }
+    virtual int set_output(int grpid, int idx, unsigned long long phy_addr, unsigned long size, void *vir_addr = nullptr)
+    {
+        (void)grpid; (void)idx; (void)phy_addr; (void)size; (void)vir_addr;
+        return -1;
+    }
+
     virtual int inference() = 0;
     virtual int inference(int grpid) = 0;
+    virtual int inference_async(int grpid, void *stream)
+    {
+        (void)stream;
+        return inference(grpid);
+    }
 
     // ---- Multi-slot KV cache API (device mode) ----
     // Phase 1: locate the slottable KV tensors (K_cache/V_cache), record slot 0

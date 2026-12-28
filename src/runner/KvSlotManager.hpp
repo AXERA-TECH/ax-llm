@@ -37,6 +37,9 @@ struct IKvSlotHost {
     virtual void slot_reset_kv_cache() = 0;
     virtual void slot_capture_decode_state(KvCacheSlot &s) = 0;       // Impl's 7 decode-state members -> slot
     virtual void slot_restore_decode_state(const KvCacheSlot &s) = 0; // slot -> Impl's 7 decode-state members
+    virtual int  slot_sub_layers() const { return 1; }
+    virtual std::string slot_kv_in_k_name(int /*sub*/) const { return "K_cache"; }
+    virtual std::string slot_kv_in_v_name(int /*sub*/) const { return "V_cache"; }
 };
 
 class KvSlotManager {
@@ -139,11 +142,15 @@ public:
         {
             size_t per_slot = 0;
             const int gid0 = host_.slot_decode_grpids_back();
+            const int sub_layers = std::max(1, host_.slot_sub_layers());
             for (int i = 0; i < attr_.axmodel_num; ++i)
             {
                 const int gid = host_.slot_decode_gid_for_layer(i, gid0);
-                per_slot += (size_t)layers_[i].layer.get_input(gid, "K_cache").nSize;
-                per_slot += (size_t)layers_[i].layer.get_input(gid, "V_cache").nSize;
+                for (int sub = 0; sub < sub_layers; ++sub)
+                {
+                    per_slot += (size_t)layers_[i].layer.get_input(gid, host_.slot_kv_in_k_name(sub)).nSize;
+                    per_slot += (size_t)layers_[i].layer.get_input(gid, host_.slot_kv_in_v_name(sub)).nSize;
+                }
             }
             long long free_ram = 0;
 #ifndef _WIN32
@@ -220,33 +227,39 @@ private:
     {
         if (kv_active_slot_idx_ < 0 || kv_active_slot_idx_ >= (int)kv_slots_.size()) return;
         auto &s = kv_slots_[(size_t)kv_active_slot_idx_];
-        s.host_k.assign(attr_.axmodel_num, {});
-        s.host_v.assign(attr_.axmodel_num, {});
+        const int sub_layers = std::max(1, host_.slot_sub_layers());
+        s.host_k.assign((size_t)attr_.axmodel_num * (size_t)sub_layers, {});
+        s.host_v.assign((size_t)attr_.axmodel_num * (size_t)sub_layers, {});
         const int precompute_len = host_.slot_precompute_len();
         for (int m = 0; m < attr_.axmodel_num; ++m)
         {
             auto &lyr = layers_[(size_t)m];
             const int devid = LLM_DEVID(lyr);
             const int gid = host_.slot_decode_gid_for_layer(m, host_.slot_decode_grpid());
-            auto &t_k = lyr.layer.get_input(gid, "K_cache");
-            auto &t_v = lyr.layer.get_input(gid, "V_cache");
-            size_t k_bytes, v_bytes;
-            if (host_.slot_is_linear_layer(m))
+            for (int sub = 0; sub < sub_layers; ++sub)
             {
-                k_bytes = (size_t)t_k.nSize;
-                v_bytes = (size_t)t_v.nSize;
+                const size_t entry = (size_t)m * (size_t)sub_layers + (size_t)sub;
+                auto &t_k = lyr.layer.get_input(gid, host_.slot_kv_in_k_name(sub));
+                auto &t_v = lyr.layer.get_input(gid, host_.slot_kv_in_v_name(sub));
+                size_t k_bytes, v_bytes;
+                if (host_.slot_is_linear_layer(m))
+                {
+                    k_bytes = (size_t)t_k.nSize;
+                    v_bytes = (size_t)t_v.nSize;
+                }
+                else
+                {
+                    const size_t layer_kv = (size_t)host_.slot_kv_cache_size_for_layer(m);
+                    const size_t prefix_bytes = (size_t)std::max(0, precompute_len) * layer_kv * sizeof(unsigned short);
+                    k_bytes = std::min(prefix_bytes, (size_t)t_k.nSize);
+                    v_bytes = std::min(prefix_bytes, (size_t)t_v.nSize);
+                }
+                s.host_k[entry].resize(k_bytes);
+                s.host_v[entry].resize(v_bytes);
+                // On-chip cached CMM: llm_d2h() invalidates before copying out.
+                if (k_bytes) llm_d2h(s.host_k[entry].data(), LLM_RADDR(t_k), k_bytes, devid);
+                if (v_bytes) llm_d2h(s.host_v[entry].data(), LLM_RADDR(t_v), v_bytes, devid);
             }
-            else
-            {
-                const size_t layer_kv = (size_t)host_.slot_kv_cache_size_for_layer(m);
-                const size_t prefix_bytes = (size_t)std::max(0, precompute_len) * layer_kv * sizeof(unsigned short);
-                k_bytes = std::min(prefix_bytes, (size_t)t_k.nSize);
-                v_bytes = std::min(prefix_bytes, (size_t)t_v.nSize);
-            }
-            s.host_k[(size_t)m].resize(k_bytes);
-            s.host_v[(size_t)m].resize(v_bytes);
-            if (k_bytes) llm_d2h(s.host_k[(size_t)m].data(), LLM_RADDR(t_k), k_bytes, devid);
-            if (v_bytes) llm_d2h(s.host_v[(size_t)m].data(), LLM_RADDR(t_v), v_bytes, devid);
         }
     }
 
@@ -254,27 +267,32 @@ private:
     bool host_load_kv(int idx)
     {
         auto &s = kv_slots_[(size_t)idx];
-        if ((int)s.host_k.size() != attr_.axmodel_num) return true; // fresh slot, nothing to load
+        const int sub_layers = std::max(1, host_.slot_sub_layers());
+        if (s.host_k.size() != (size_t)attr_.axmodel_num * (size_t)sub_layers) return true; // fresh slot, nothing to load
         for (int m = 0; m < attr_.axmodel_num; ++m)
         {
             auto &lyr = layers_[(size_t)m];
             const int devid = LLM_DEVID(lyr);
             const int gid = host_.slot_decode_gid_for_layer(m, host_.slot_decode_grpid());
-            auto &t_k = lyr.layer.get_input(gid, "K_cache");
-            auto &t_v = lyr.layer.get_input(gid, "V_cache");
-            if (host_.slot_is_linear_layer(m) &&
-                (s.host_k[(size_t)m].size() != (size_t)t_k.nSize ||
-                 s.host_v[(size_t)m].size() != (size_t)t_v.nSize))
+            for (int sub = 0; sub < sub_layers; ++sub)
             {
-                ALOGE("linear host slot size mismatch: slot=%d layer=%d K=%zu/%u V=%zu/%u",
-                      idx, m, s.host_k[(size_t)m].size(), t_k.nSize,
-                      s.host_v[(size_t)m].size(), t_v.nSize);
-                return false;
+                const size_t entry = (size_t)m * (size_t)sub_layers + (size_t)sub;
+                auto &t_k = lyr.layer.get_input(gid, host_.slot_kv_in_k_name(sub));
+                auto &t_v = lyr.layer.get_input(gid, host_.slot_kv_in_v_name(sub));
+                if (host_.slot_is_linear_layer(m) &&
+                    (s.host_k[entry].size() != (size_t)t_k.nSize ||
+                     s.host_v[entry].size() != (size_t)t_v.nSize))
+                {
+                    ALOGE("linear host slot size mismatch: slot=%d layer=%d sub=%d K=%zu/%u V=%zu/%u",
+                          idx, m, sub, s.host_k[entry].size(), t_k.nSize,
+                          s.host_v[entry].size(), t_v.nSize);
+                    return false;
+                }
+                if (!s.host_k[entry].empty())
+                    llm_h2d(LLM_WADDR(t_k), s.host_k[entry].data(), std::min(s.host_k[entry].size(), (size_t)t_k.nSize), devid);
+                if (!s.host_v[entry].empty())
+                    llm_h2d(LLM_WADDR(t_v), s.host_v[entry].data(), std::min(s.host_v[entry].size(), (size_t)t_v.nSize), devid);
             }
-            if (!s.host_k[(size_t)m].empty())
-                llm_h2d(LLM_WADDR(t_k), s.host_k[(size_t)m].data(), std::min(s.host_k[(size_t)m].size(), (size_t)t_k.nSize), devid);
-            if (!s.host_v[(size_t)m].empty())
-                llm_h2d(LLM_WADDR(t_v), s.host_v[(size_t)m].data(), std::min(s.host_v[(size_t)m].size(), (size_t)t_v.nSize), devid);
         }
         return true;
     }

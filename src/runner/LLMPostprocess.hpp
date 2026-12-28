@@ -13,6 +13,9 @@
 #include "utils/json.hpp"
 #include "utils/sample_log.h"
 #include "SamplingRequest.hpp"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 class LLMPostprocess
 {
@@ -151,23 +154,7 @@ private:
 
     int argmax_index_bf16(const unsigned short *logits, int n) const
     {
-        if (!logits || n <= 0)
-            return 0;
-
-        int max_index = -1;
-        float max_value = -std::numeric_limits<float>::infinity();
-        for (int i = 0; i < n; ++i)
-        {
-            if (pad_token_id >= 0 && i == pad_token_id)
-                continue;
-            const float value = bfloat16(logits[i]).fp32();
-            if (max_index < 0 || value > max_value)
-            {
-                max_value = value;
-                max_index = i;
-            }
-        }
-        return max_index >= 0 ? max_index : 0;
+        return argmax_index_bf16_fast(logits, n, pad_token_id);
     }
 
     // 增强多样性
@@ -518,6 +505,130 @@ public:
         return apply_logits(logits, history, resolve_effective_sampling());
     }
 
+    static int argmax_index_bf16_scalar(const unsigned short *logits, int n, int skip_token_id = -1)
+    {
+        if (!logits || n <= 0)
+            return 0;
+
+        int max_index = -1;
+        float max_value = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < n; ++i)
+        {
+            if (skip_token_id >= 0 && i == skip_token_id)
+                continue;
+            const float value = bfloat16(logits[i]).fp32();
+            if (max_index < 0 || value > max_value)
+            {
+                max_value = value;
+                max_index = i;
+            }
+        }
+        return max_index >= 0 ? max_index : 0;
+    }
+
+    static int argmax_index_bf16_fast(const unsigned short *logits, int n, int skip_token_id = -1)
+    {
+        if (!logits || n <= 0)
+            return 0;
+
+#if defined(__aarch64__)
+        int max_index = -1;
+        float max_value = -std::numeric_limits<float>::infinity();
+        int i = 0;
+        for (; i < n; ++i)
+        {
+            if (skip_token_id >= 0 && i == skip_token_id)
+                continue;
+            max_value = bfloat16(logits[i]).fp32();
+            max_index = i;
+            ++i;
+            break;
+        }
+        if (max_index < 0)
+            return 0;
+        if (std::isnan(max_value))
+            return max_index;
+
+        float32x4_t vmax = vdupq_n_f32(max_value);
+        for (; i + 16 <= n; i += 16)
+        {
+            const uint16x8_t r0 = vld1q_u16(logits + i);
+            const uint16x8_t r1 = vld1q_u16(logits + i + 8);
+            const float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r0), 16));
+            const float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r0), 16));
+            const float32x4_t f2 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r1), 16));
+            const float32x4_t f3 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r1), 16));
+            const uint32x4_t any = vorrq_u32(
+                vorrq_u32(vcgtq_f32(f0, vmax), vcgtq_f32(f1, vmax)),
+                vorrq_u32(vcgtq_f32(f2, vmax), vcgtq_f32(f3, vmax)));
+            if (vmaxvq_u32(any) != 0)
+            {
+                for (int k = 0; k < 16; ++k)
+                {
+                    const int idx = i + k;
+                    if (skip_token_id >= 0 && idx == skip_token_id)
+                        continue;
+                    const float value = bfloat16(logits[idx]).fp32();
+                    if (value > max_value)
+                    {
+                        max_value = value;
+                        max_index = idx;
+                    }
+                }
+                vmax = vdupq_n_f32(max_value);
+            }
+        }
+        for (; i < n; ++i)
+        {
+            if (skip_token_id >= 0 && i == skip_token_id)
+                continue;
+            const float value = bfloat16(logits[i]).fp32();
+            if (value > max_value)
+            {
+                max_value = value;
+                max_index = i;
+            }
+        }
+        return max_index;
+#else
+        return argmax_index_bf16_scalar(logits, n, skip_token_id);
+#endif
+    }
+
+    static void convert_bf16_to_fp32_scalar(const unsigned short *src, float *dst, int n)
+    {
+        if (!src || !dst || n <= 0)
+            return;
+        for (int i = 0; i < n; ++i)
+            dst[i] = bfloat16(src[i]).fp32();
+    }
+
+    static void convert_bf16_to_fp32(const unsigned short *src, float *dst, int n)
+    {
+        if (!src || !dst || n <= 0)
+            return;
+        int i = 0;
+#if defined(__aarch64__)
+        for (; i + 16 <= n; i += 16)
+        {
+            const uint16x8_t r0 = vld1q_u16(src + i);
+            const uint16x8_t r1 = vld1q_u16(src + i + 8);
+            vst1q_f32(dst + i, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r0), 16)));
+            vst1q_f32(dst + i + 4, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r0), 16)));
+            vst1q_f32(dst + i + 8, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r1), 16)));
+            vst1q_f32(dst + i + 12, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r1), 16)));
+        }
+        for (; i + 8 <= n; i += 8)
+        {
+            const uint16x8_t r0 = vld1q_u16(src + i);
+            vst1q_f32(dst + i, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(r0), 16)));
+            vst1q_f32(dst + i + 4, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(r0), 16)));
+        }
+#endif
+        for (; i < n; ++i)
+            dst[i] = bfloat16(src[i]).fp32();
+    }
+
     int apply_bf16(const unsigned short *logits, int n, const std::vector<int> &history)
     {
         const auto eff = resolve_effective_sampling();
@@ -533,8 +644,8 @@ public:
         }
 
         std::vector<float> fp32_logits((size_t)std::max(0, n));
-        for (int i = 0; i < n; ++i)
-            fp32_logits[(size_t)i] = bfloat16(logits[i]).fp32();
+        if (n > 0)
+            convert_bf16_to_fp32(logits, fp32_logits.data(), n);
         return apply_logits(fp32_logits, history, eff);
     }
 };

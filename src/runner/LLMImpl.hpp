@@ -290,6 +290,9 @@ struct LLM::Impl : public IKvSlotHost {
     int  slot_decode_grpid() const override { return decode_grpid; }
     int  slot_decode_grpids_back() const override { return decode_grpids_.empty() ? 0 : decode_grpids_.back(); }
     int  slot_precompute_len() const override { return precompute_len; }
+    int  slot_sub_layers() const override { return sub_layers_; }
+    std::string slot_kv_in_k_name(int sub) const override { return kv_in_k_name(sub); }
+    std::string slot_kv_in_v_name(int sub) const override { return kv_in_v_name(sub); }
     void slot_reset_kv_cache() override { ResetKVCache(); }
     void slot_capture_decode_state(KvCacheSlot &s) override {
         s.last_history_snapshot = last_history_snapshot;
@@ -442,35 +445,88 @@ struct LLM::Impl : public IKvSlotHost {
         return true;
     }
 
-#ifdef USE_AXCL
-    // ---- Decode IO sharing (AXCL) ----
-    // Every synchronous AXCL call is a PCIe round trip plus a hop to the device
-    // worker thread (~0.15-0.2 ms), and the decode loop issued six of them per
-    // layer per token. While decoding, layers whose "indices"/"mask" contents are
-    // identical are bound to one device buffer (uploaded once per token), and
-    // layer m's "output" buffer is bound as layer m+1's "input" so the hidden-state
-    // D2D copy disappears. Bindings are restored when decoding ends, because each
-    // runner's deinit() frees its tensors by address and must never see a shared
-    // buffer. AXLLM_DECODE_IO_SHARE=0 keeps the original per-layer path.
+    // Packed multi-layer model support:
+    //   K=1: unindexed "K_cache"/"V_cache" and "K_cache_out"/"V_cache_out"
+    //   K>=1 packed: indexed "K_cache_0..K-1"/"V_cache_0..K-1" and "*_out_0..K-1"
+    int sub_layers_ = 1;
+    bool kv_indexed_ = false;
+
+    std::string kv_in_k_name(int sub) const
+    {
+        return kv_indexed_ ? ("K_cache_" + std::to_string(sub)) : std::string("K_cache");
+    }
+    std::string kv_in_v_name(int sub) const
+    {
+        return kv_indexed_ ? ("V_cache_" + std::to_string(sub)) : std::string("V_cache");
+    }
+    std::string kv_out_k_name(int sub) const
+    {
+        return kv_indexed_ ? ("K_cache_out_" + std::to_string(sub)) : std::string("K_cache_out");
+    }
+    std::string kv_out_v_name(int sub) const
+    {
+        return kv_indexed_ ? ("V_cache_out_" + std::to_string(sub)) : std::string("V_cache_out");
+    }
+    void detect_kv_sub_layers(ax_runner_t &ref_layer)
+    {
+        if (try_get_group_input_tensor(ref_layer, 0, "K_cache") != nullptr)
+        {
+            kv_indexed_ = false;
+            sub_layers_ = 1;
+        }
+        else
+        {
+            int cnt = 0;
+            while (try_get_group_input_tensor(ref_layer, 0, ("K_cache_" + std::to_string(cnt)).c_str()) != nullptr)
+                ++cnt;
+            kv_indexed_ = (cnt > 0);
+            sub_layers_ = std::max(1, cnt);
+        }
+        ALOGI("detected KV sub_layers : %d (indexed=%d)", sub_layers_, kv_indexed_ ? 1 : 0);
+    }
+
+    // ---- Decode IO sharing & direct KV write (AXCL and AX650 on-chip) ----
+    // While decoding, layers whose "indices"/"mask" contents are identical are
+    // bound to one shared buffer (written/flushed once per token), layer m's
+    // "output" buffer is chained as layer m+1's "input", the last layer's
+    // "output" is chained into llama_post's "input", and each layer's
+    // K_cache_out[_j]/V_cache_out[_j] outputs are re-pointed directly at slot
+    // kv_slot of its K_cache[_j]/V_cache[_j] buffers.
+    //
+    // On AX650 on-chip (cached CMM), this also eliminates per-layer CPU copies
+    // and redundant MflushCache/MinvalidateCache ioctls: intermediate outputs
+    // are cleaned once when entering decode, only the 3-4 CPU-written buffers
+    // are flushed per token, llama_post keeps output invalidation for logits,
+    // and the NPU-written KV slot range is invalidated on bucket switch or
+    // decode exit so subsequent CPU readers always see fresh DDR contents.
+    //
+    // Bindings and sync flags are restored on decode exit (RAII guard) and in
+    // Deinit(), because each runner's deinit() frees its own tensors by address.
+    // AXLLM_DECODE_IO_SHARE=0 disables IO sharing; AXLLM_DECODE_KV_DIRECT=0
+    // disables direct KV writes; AXLLM_LEGACY_FULL_SYNC=1 keeps full auto-sync.
     struct DecodeIoBinding
     {
         int layer;
         int grpid;
         int idx;
         unsigned long long phy;
+        void *vir;
         unsigned long size;
     };
     std::vector<DecodeIoBinding> decode_io_saved_;
     std::vector<unsigned char> decode_io_owns_indices_; // 1: layer uploads its own "indices"
     std::vector<unsigned char> decode_io_owns_mask_;    // 1: layer uploads its own "mask"
-    // K/V written straight into the cache: each token, a layer's K_cache_out/V_cache_out are
-    // re-pointed at slot kv_slot of its K_cache/V_cache inputs. That slot is masked for the
-    // current token (build_decode_mask opens only [0, kv_slot) plus the tail element), so the
-    // layer never reads what it writes there, and the two per-layer D2D copies disappear.
-    // Re-pointing an IO buffer is host-only (~0.1 us) while a copy is a ~0.15 ms round trip.
-    // AXLLM_DECODE_KV_DIRECT=0 turns just this part off.
     bool decode_kv_direct_ = false;
     std::vector<int> decode_kv_redirected_gid_; // per layer: decode group whose outputs are re-pointed, -1 = none
+    bool decode_io_post_saved_ = false;
+    DecodeIoBinding decode_io_post_binding_{};
+#ifndef USE_AXCL
+    bool decode_io_fast_sync_active_ = false;
+    std::vector<std::pair<bool, bool>> decode_io_saved_layer_sync_;
+    bool decode_io_saved_post_before_sync_ = false;
+    unsigned int decode_kv_direct_min_slot_ = ~0u;
+    unsigned int decode_kv_direct_max_slot_ = 0u;
+#endif
 
     bool decode_io_share_allowed() const
     {
@@ -489,17 +545,55 @@ struct LLM::Impl : public IKvSlotHost {
         return layer_idx < 0 || layer_idx >= (int)owns.size() || owns[(size_t)layer_idx] != 0;
     }
 
-    bool decode_io_rebind_input(int layer_idx, int grpid, const char *name, unsigned long long phy, unsigned long size)
+    bool decode_io_rebind_input(int layer_idx, int grpid, const char *name,
+                                unsigned long long phy, unsigned long size, void *vir)
     {
         auto &runner = llama_layers[(size_t)layer_idx].layer;
         const ax_runner_tensor_t *t = try_get_group_input_tensor(runner, grpid, name);
         if (!t || (unsigned long)t->nSize != size) return false;
-        if (t->phyAddr == phy) return true;
-        const DecodeIoBinding saved{layer_idx, grpid, (int)t->nIdx, t->phyAddr, (unsigned long)t->nSize};
-        if (runner.set_input(grpid, (int)t->nIdx, phy, size) != 0) return false;
+        if (t->phyAddr == phy && t->pVirAddr == vir) return true;
+        const DecodeIoBinding saved{layer_idx, grpid, (int)t->nIdx, t->phyAddr, t->pVirAddr, (unsigned long)t->nSize};
+        if (runner.set_input(grpid, (int)t->nIdx, phy, size, vir) != 0) return false;
         decode_io_saved_.push_back(saved);
         return true;
     }
+
+#ifndef USE_AXCL
+    void decode_kv_invalidate_direct_written()
+    {
+        if (decode_kv_direct_min_slot_ >= decode_kv_direct_max_slot_)
+        {
+            decode_kv_direct_min_slot_ = ~0u;
+            decode_kv_direct_max_slot_ = 0u;
+            return;
+        }
+        auto &reg = CmmFlushRegistry::instance();
+        const unsigned int slot_begin = decode_kv_direct_min_slot_;
+        const unsigned int slot_count = decode_kv_direct_max_slot_ - decode_kv_direct_min_slot_;
+        for (int m = 0; m < (int)decode_kv_redirected_gid_.size(); ++m)
+        {
+            const int gid = decode_kv_redirected_gid_[(size_t)m];
+            if (gid < 0) continue;
+            auto &runner = llama_layers[(size_t)m].layer;
+            const size_t slot_bytes = (size_t)kv_cache_size_for_layer(m) * sizeof(unsigned short);
+            const size_t off = (size_t)slot_begin * slot_bytes;
+            const size_t len = (size_t)slot_count * slot_bytes;
+            for (int sub = 0; sub < sub_layers_; ++sub)
+            {
+                const ax_runner_tensor_t *in_k = try_get_group_input_tensor(runner, gid, kv_in_k_name(sub).c_str());
+                const ax_runner_tensor_t *in_v = try_get_group_input_tensor(runner, gid, kv_in_v_name(sub).c_str());
+                if (in_k && in_k->pVirAddr && off < (size_t)in_k->nSize)
+                    reg.invalidate_read(static_cast<const unsigned char *>(in_k->pVirAddr) + off,
+                                        std::min(len, (size_t)in_k->nSize - off));
+                if (in_v && in_v->pVirAddr && off < (size_t)in_v->nSize)
+                    reg.invalidate_read(static_cast<const unsigned char *>(in_v->pVirAddr) + off,
+                                        std::min(len, (size_t)in_v->nSize - off));
+            }
+        }
+        decode_kv_direct_min_slot_ = ~0u;
+        decode_kv_direct_max_slot_ = 0u;
+    }
+#endif
 
     void decode_io_share_begin(int global_decode_grpid)
     {
@@ -532,7 +626,7 @@ struct LLM::Impl : public IKvSlotHost {
                 {
                     const ax_runner_tensor_t *idx_r = try_get_group_input_tensor(ref, ref_gid, "indices");
                     if (idx_r && idx_r->nSize == idx_m->nSize &&
-                        decode_io_rebind_input(m, gid, "indices", idx_r->phyAddr, idx_r->nSize))
+                        decode_io_rebind_input(m, gid, "indices", idx_r->phyAddr, (unsigned long)idx_r->nSize, idx_r->pVirAddr))
                         decode_io_owns_indices_[(size_t)m] = 0;
                 }
                 if (mask_m && decode_io_owns_mask_[(size_t)m] && decode_io_owns_mask_[(size_t)r] &&
@@ -540,7 +634,7 @@ struct LLM::Impl : public IKvSlotHost {
                 {
                     const ax_runner_tensor_t *mask_r = try_get_group_input_tensor(ref, ref_gid, "mask");
                     if (mask_r && mask_r->nSize == mask_m->nSize &&
-                        decode_io_rebind_input(m, gid, "mask", mask_r->phyAddr, mask_r->nSize))
+                        decode_io_rebind_input(m, gid, "mask", mask_r->phyAddr, (unsigned long)mask_r->nSize, mask_r->pVirAddr))
                         decode_io_owns_mask_[(size_t)m] = 0;
                 }
             }
@@ -550,10 +644,60 @@ struct LLM::Impl : public IKvSlotHost {
             if (prev.get_devid() == devid)
             {
                 const auto &prev_out = prev.get_output(decode_gid_for_layer(m - 1, global_decode_grpid), "output");
-                decode_io_rebind_input(m, gid, "input", prev_out.phyAddr, (unsigned long)prev_out.nSize);
+                decode_io_rebind_input(m, gid, "input", prev_out.phyAddr, (unsigned long)prev_out.nSize, prev_out.pVirAddr);
             }
         }
-        ALOGI("decode io share: %zu input bindings redirected", decode_io_saved_.size());
+
+        // Chain last layer output directly into llama_post input.
+        if (n > 0)
+        {
+            auto &last_lyr = llama_layers[(size_t)(n - 1)].layer;
+            if (llama_post.get_devid() == last_lyr.get_devid())
+            {
+                const int last_gid = decode_gid_for_layer(n - 1, global_decode_grpid);
+                const ax_runner_tensor_t *last_out = try_get_group_output_tensor(last_lyr, last_gid, "output");
+                const ax_runner_tensor_t *post_in = try_get_group_input_tensor(llama_post, 0, "input");
+                if (last_out && post_in && last_out->nSize == post_in->nSize &&
+                    (post_in->phyAddr != last_out->phyAddr || post_in->pVirAddr != last_out->pVirAddr))
+                {
+                    DecodeIoBinding saved{-1, 0, (int)post_in->nIdx, post_in->phyAddr, post_in->pVirAddr, (unsigned long)post_in->nSize};
+                    if (llama_post.set_input(0, (int)post_in->nIdx, last_out->phyAddr, (unsigned long)last_out->nSize, last_out->pVirAddr) == 0)
+                    {
+                        decode_io_post_binding_ = saved;
+                        decode_io_post_saved_ = true;
+                    }
+                }
+            }
+        }
+
+#ifndef USE_AXCL
+        // On AX650 on-chip cached CMM, flush each layer's decode output once
+        // before entering zero-copy decode so no dirty ARM cache line from
+        // earlier CPU accesses can later evict over NPU-to-NPU DDR handoffs.
+        // Unless AXLLM_LEGACY_FULL_SYNC=1 is set, disable redundant per-layer
+        // auto-sync and flush only the 3-4 CPU-written buffers per token.
+        if (std::getenv("AXLLM_LEGACY_FULL_SYNC") == nullptr)
+        {
+            decode_io_saved_layer_sync_.resize((size_t)n);
+            for (int m = 0; m < n; ++m)
+            {
+                auto &lyr = llama_layers[(size_t)m].layer;
+                const int gid = decode_gid_for_layer(m, global_decode_grpid);
+                const ax_runner_tensor_t *out_t = try_get_group_output_tensor(lyr, gid, "output");
+                if (out_t && out_t->pVirAddr && out_t->nSize > 0)
+                    AX_SYS_MflushCache((AX_U64)out_t->phyAddr, out_t->pVirAddr, (AX_U32)out_t->nSize);
+                decode_io_saved_layer_sync_[(size_t)m] = {lyr._auto_sync_before_inference, lyr._auto_sync_after_inference};
+                lyr.set_auto_sync_before_inference(false);
+                lyr.set_auto_sync_after_inference(false);
+            }
+            decode_io_saved_post_before_sync_ = llama_post._auto_sync_before_inference;
+            if (decode_io_post_saved_)
+                llama_post.set_auto_sync_before_inference(false);
+            decode_io_fast_sync_active_ = true;
+        }
+#endif
+        ALOGI("decode io share: %zu layer bindings + post=%d redirected (sub_layers=%d)",
+              decode_io_saved_.size(), decode_io_post_saved_ ? 1 : 0, sub_layers_);
     }
 
     void decode_kv_restore_outputs(int layer_idx)
@@ -562,48 +706,92 @@ struct LLM::Impl : public IKvSlotHost {
         if (gid < 0) return;
         auto &runner = llama_layers[(size_t)layer_idx].layer;
         // set_output() leaves the tensor table untouched, so it still holds the original buffers.
-        for (const char *name : {"K_cache_out", "V_cache_out"})
+        for (int sub = 0; sub < sub_layers_; ++sub)
         {
-            const ax_runner_tensor_t *t = try_get_group_output_tensor(runner, gid, name);
-            if (t) runner.set_output(gid, (int)t->nIdx, t->phyAddr, (unsigned long)t->nSize);
+            const std::string k_out = kv_out_k_name(sub);
+            const std::string v_out = kv_out_v_name(sub);
+            for (const std::string &name : {k_out, v_out})
+            {
+                const ax_runner_tensor_t *t = try_get_group_output_tensor(runner, gid, name.c_str());
+                if (t) runner.set_output(gid, (int)t->nIdx, t->phyAddr, (unsigned long)t->nSize, t->pVirAddr);
+            }
         }
         decode_kv_redirected_gid_[(size_t)layer_idx] = -1;
     }
 
-    // Returns true when this layer's K/V outputs now land directly in cache slot kv_slot.
-    bool decode_kv_bind_slot(int layer_idx, int gid, const ax_runner_tensor_t &in_k, const ax_runner_tensor_t &in_v,
-                             unsigned int kv_slot)
+    // Returns true when all sub-layers' K/V outputs now land directly in cache slot kv_slot.
+    bool decode_kv_bind_slot(int layer_idx, int gid, unsigned int kv_slot)
     {
         if (!decode_kv_direct_ || layer_idx >= (int)decode_kv_redirected_gid_.size()) return false;
         auto &runner = llama_layers[(size_t)layer_idx].layer;
-        const ax_runner_tensor_t *out_k = try_get_group_output_tensor(runner, gid, "K_cache_out");
-        const ax_runner_tensor_t *out_v = try_get_group_output_tensor(runner, gid, "V_cache_out");
         const size_t slot_bytes = (size_t)kv_cache_size_for_layer(layer_idx) * sizeof(unsigned short);
         const size_t off = (size_t)kv_slot * slot_bytes;
-        if (!out_k || !out_v || (size_t)out_k->nSize != slot_bytes || (size_t)out_v->nSize != slot_bytes ||
-            off + slot_bytes > (size_t)in_k.nSize || off + slot_bytes > (size_t)in_v.nSize)
-            return false;
-
         decode_kv_redirected_gid_[(size_t)layer_idx] = gid;
-        if (runner.set_output(gid, (int)out_k->nIdx, in_k.phyAddr + off, (unsigned long)slot_bytes) == 0 &&
-            runner.set_output(gid, (int)out_v->nIdx, in_v.phyAddr + off, (unsigned long)slot_bytes) == 0)
-            return true;
-        decode_kv_restore_outputs(layer_idx); // half-applied: fall back to the copy path
-        return false;
+        for (int sub = 0; sub < sub_layers_; ++sub)
+        {
+            const ax_runner_tensor_t *in_k = try_get_group_input_tensor(runner, gid, kv_in_k_name(sub).c_str());
+            const ax_runner_tensor_t *in_v = try_get_group_input_tensor(runner, gid, kv_in_v_name(sub).c_str());
+            const ax_runner_tensor_t *out_k = try_get_group_output_tensor(runner, gid, kv_out_k_name(sub).c_str());
+            const ax_runner_tensor_t *out_v = try_get_group_output_tensor(runner, gid, kv_out_v_name(sub).c_str());
+            if (!in_k || !in_v || !out_k || !out_v ||
+                (size_t)out_k->nSize != slot_bytes || (size_t)out_v->nSize != slot_bytes ||
+                off + slot_bytes > (size_t)in_k->nSize || off + slot_bytes > (size_t)in_v->nSize)
+            {
+                decode_kv_restore_outputs(layer_idx);
+                return false;
+            }
+            void *k_vir = in_k->pVirAddr ? (static_cast<unsigned char *>(in_k->pVirAddr) + off) : nullptr;
+            void *v_vir = in_v->pVirAddr ? (static_cast<unsigned char *>(in_v->pVirAddr) + off) : nullptr;
+            if (runner.set_output(gid, (int)out_k->nIdx, in_k->phyAddr + off, (unsigned long)slot_bytes, k_vir) != 0 ||
+                runner.set_output(gid, (int)out_v->nIdx, in_v->phyAddr + off, (unsigned long)slot_bytes, v_vir) != 0)
+            {
+                decode_kv_restore_outputs(layer_idx); // half-applied: fall back to the copy path
+                return false;
+            }
+        }
+#ifndef USE_AXCL
+        if (kv_slot < decode_kv_direct_min_slot_) decode_kv_direct_min_slot_ = kv_slot;
+        if (kv_slot + 1u > decode_kv_direct_max_slot_) decode_kv_direct_max_slot_ = kv_slot + 1u;
+#endif
+        return true;
     }
 
     void decode_io_share_end()
     {
+#ifndef USE_AXCL
+        decode_kv_invalidate_direct_written();
+#endif
         for (int m = 0; m < (int)decode_kv_redirected_gid_.size(); ++m) decode_kv_restore_outputs(m);
         decode_kv_redirected_gid_.clear();
         decode_kv_direct_ = false;
+        if (decode_io_post_saved_)
+        {
+            llama_post.set_input(decode_io_post_binding_.grpid,
+                                 decode_io_post_binding_.idx,
+                                 decode_io_post_binding_.phy,
+                                 decode_io_post_binding_.size,
+                                 decode_io_post_binding_.vir);
+            decode_io_post_saved_ = false;
+        }
         for (auto it = decode_io_saved_.rbegin(); it != decode_io_saved_.rend(); ++it)
-            llama_layers[(size_t)it->layer].layer.set_input(it->grpid, it->idx, it->phy, it->size);
+            llama_layers[(size_t)it->layer].layer.set_input(it->grpid, it->idx, it->phy, it->size, it->vir);
         decode_io_saved_.clear();
         decode_io_owns_indices_.clear();
         decode_io_owns_mask_.clear();
-    }
+#ifndef USE_AXCL
+        if (decode_io_fast_sync_active_)
+        {
+            for (size_t m = 0; m < decode_io_saved_layer_sync_.size() && m < llama_layers.size(); ++m)
+            {
+                llama_layers[m].layer.set_auto_sync_before_inference(decode_io_saved_layer_sync_[m].first);
+                llama_layers[m].layer.set_auto_sync_after_inference(decode_io_saved_layer_sync_[m].second);
+            }
+            llama_post.set_auto_sync_before_inference(decode_io_saved_post_before_sync_);
+            decode_io_saved_layer_sync_.clear();
+            decode_io_fast_sync_active_ = false;
+        }
 #endif
+    }
 
     static std::string context_limit_user_message()
     {
@@ -892,17 +1080,20 @@ struct LLM::Impl : public IKvSlotHost {
                 // Some models/backends may not map KV cache buffers into CPU virtual address
                 // space for every group (or may use group-suffixed tensor names). Clearing KV
                 // is best-effort: skip tensors that are missing or not writable from host.
-                const auto *k = try_get_group_input_tensor(lyr.layer, gid, "K_cache");
-                const auto *v = try_get_group_input_tensor(lyr.layer, gid, "V_cache");
-                if (k)
+                for (int sub = 0; sub < sub_layers_; ++sub)
                 {
-                    void *kaddr = LLM_WADDR(*k);
-                    if (kaddr && k->nSize) llm_memset(kaddr, 0, k->nSize, devid);
-                }
-                if (v)
-                {
-                    void *vaddr = LLM_WADDR(*v);
-                    if (vaddr && v->nSize) llm_memset(vaddr, 0, v->nSize, devid);
+                    const auto *k = try_get_group_input_tensor(lyr.layer, gid, kv_in_k_name(sub).c_str());
+                    const auto *v = try_get_group_input_tensor(lyr.layer, gid, kv_in_v_name(sub).c_str());
+                    if (k)
+                    {
+                        void *kaddr = LLM_WADDR(*k);
+                        if (kaddr && k->nSize) llm_memset(kaddr, 0, k->nSize, devid);
+                    }
+                    if (v)
+                    {
+                        void *vaddr = LLM_WADDR(*v);
+                        if (vaddr && v->nSize) llm_memset(vaddr, 0, v->nSize, devid);
+                    }
                 }
             }
         }
@@ -933,8 +1124,8 @@ struct LLM::Impl : public IKvSlotHost {
 
             auto &lyr = llama_layers[(size_t)i];
             const int layer_decode_grpid = decode_gid_for_layer(i, decode_grpid);
-            auto &t_k = lyr.layer.get_input(layer_decode_grpid, "K_cache");
-            auto &t_v = lyr.layer.get_input(layer_decode_grpid, "V_cache");
+            auto &t_k = lyr.layer.get_input(layer_decode_grpid, kv_in_k_name(0));
+            auto &t_v = lyr.layer.get_input(layer_decode_grpid, kv_in_v_name(0));
             snapshot.k[(size_t)i].resize((size_t)t_k.nSize);
             snapshot.v[(size_t)i].resize((size_t)t_v.nSize);
             llm_d2h(snapshot.k[(size_t)i].data(), LLM_RADDR(t_k), t_k.nSize, LLM_DEVID(lyr));
@@ -963,8 +1154,8 @@ struct LLM::Impl : public IKvSlotHost {
             auto &lyr = llama_layers[(size_t)i];
             const int devid = LLM_DEVID(lyr);
             const int src_gid = decode_gid_for_layer(i, decode_grpid);
-            auto &dst_k = lyr.layer.get_input(src_gid, "K_cache");
-            auto &dst_v = lyr.layer.get_input(src_gid, "V_cache");
+            auto &dst_k = lyr.layer.get_input(src_gid, kv_in_k_name(0));
+            auto &dst_v = lyr.layer.get_input(src_gid, kv_in_v_name(0));
             const auto &snapshot_k = it->k[(size_t)i];
             const auto &snapshot_v = it->v[(size_t)i];
             if (snapshot_k.size() != (size_t)dst_k.nSize || snapshot_v.size() != (size_t)dst_v.nSize)
@@ -1342,8 +1533,8 @@ struct LLM::Impl : public IKvSlotHost {
     {
         try
         {
-            auto &dst_k = layer.get_input(gid, "K_cache");
-            auto &dst_v = layer.get_input(gid, "V_cache");
+            auto &dst_k = layer.get_input(gid, kv_in_k_name(0));
+            auto &dst_v = layer.get_input(gid, kv_in_v_name(0));
             if (dst_k.nSize != out_k.nSize || dst_v.nSize != out_v.nSize ||
                 !axllm::qwen3_5::Runtime::compatible_cache_dtype(out_k.eDataType, dst_k.eDataType) ||
                 !axllm::qwen3_5::Runtime::compatible_cache_dtype(out_v.eDataType, dst_v.eDataType))
@@ -1410,8 +1601,8 @@ struct LLM::Impl : public IKvSlotHost {
                                             int devid,
                                             bool sync_prefill_groups) const
     {
-        const ax_runner_tensor_t *src_out_k = try_get_group_output_tensor(layer, src_gid, "K_cache_out");
-        const ax_runner_tensor_t *src_out_v = try_get_group_output_tensor(layer, src_gid, "V_cache_out");
+        const ax_runner_tensor_t *src_out_k = try_get_group_output_tensor(layer, src_gid, kv_out_k_name(0).c_str());
+        const ax_runner_tensor_t *src_out_v = try_get_group_output_tensor(layer, src_gid, kv_out_v_name(0).c_str());
         const bool prefer_outputs = src_out_k && src_out_v &&
                                     LLM_RADDR(*src_out_k) != nullptr &&
                                     LLM_RADDR(*src_out_v) != nullptr;
@@ -1445,15 +1636,15 @@ struct LLM::Impl : public IKvSlotHost {
         if (dst_gid == src_gid && !prefer_outputs) return true;
         try
         {
-            auto &dst_k = layer.get_input(dst_gid, "K_cache");
-            auto &dst_v = layer.get_input(dst_gid, "V_cache");
+            auto &dst_k = layer.get_input(dst_gid, kv_in_k_name(0));
+            auto &dst_v = layer.get_input(dst_gid, kv_in_v_name(0));
 
             const ax_runner_tensor_t *src_k = src_out_k;
             const ax_runner_tensor_t *src_v = src_out_v;
             if (!prefer_outputs || !src_k || !src_v)
             {
-                src_k = &layer.get_input(src_gid, "K_cache");
-                src_v = &layer.get_input(src_gid, "V_cache");
+                src_k = &layer.get_input(src_gid, kv_in_k_name(0));
+                src_v = &layer.get_input(src_gid, kv_in_v_name(0));
             }
 
             if (dst_k.nSize != src_k->nSize || dst_v.nSize != src_v->nSize ||
@@ -1592,8 +1783,11 @@ struct LLM::Impl : public IKvSlotHost {
         dump_u32_tensor("indices", 32);
         dump_bf16_tensor("mask");
         dump_bf16_tensor("input");
-        dump_bf16_tensor("K_cache");
-        dump_bf16_tensor("V_cache");
+        for (int sub = 0; sub < sub_layers_; ++sub)
+        {
+            dump_bf16_tensor(kv_in_k_name(sub).c_str());
+            dump_bf16_tensor(kv_in_v_name(sub).c_str());
+        }
     }
 
     void fill_linear_prefill_mask(std::vector<unsigned short> &linear_mask_tmp,
@@ -1631,31 +1825,37 @@ struct LLM::Impl : public IKvSlotHost {
                                          bool clear_dst) const
     {
         if (layer_kv <= 0 || valid_tokens <= 0) return;
-        auto &src_k = layer.get_input(src_gid, "K_cache");
-        auto &src_v = layer.get_input(src_gid, "V_cache");
-        auto &dst_k = layer.get_input(dst_gid, "K_cache");
-        auto &dst_v = layer.get_input(dst_gid, "V_cache");
         const size_t bytes_per_token = (size_t)layer_kv * sizeof(unsigned short);
         if (bytes_per_token == 0) return;
 
-        const size_t src_tokens_k = (size_t)src_k.nSize / bytes_per_token;
-        const size_t src_tokens_v = (size_t)src_v.nSize / bytes_per_token;
-        const size_t dst_tokens_k = (size_t)dst_k.nSize / bytes_per_token;
-        const size_t dst_tokens_v = (size_t)dst_v.nSize / bytes_per_token;
-        const size_t copy_tokens_k = std::min({(size_t)valid_tokens, src_tokens_k, dst_tokens_k});
-        const size_t copy_tokens_v = std::min({(size_t)valid_tokens, src_tokens_v, dst_tokens_v});
-        const bool same_k_buffer = LLM_WADDR(dst_k) == LLM_RADDR(src_k);
-        const bool same_v_buffer = LLM_WADDR(dst_v) == LLM_RADDR(src_v);
+        for (int sub = 0; sub < sub_layers_; ++sub)
+        {
+            const std::string kn = kv_in_k_name(sub);
+            const std::string vn = kv_in_v_name(sub);
+            auto &src_k = layer.get_input(src_gid, kn);
+            auto &src_v = layer.get_input(src_gid, vn);
+            auto &dst_k = layer.get_input(dst_gid, kn);
+            auto &dst_v = layer.get_input(dst_gid, vn);
 
-        if (clear_dst && dst_gid != src_gid && !same_k_buffer)
-            llm_memset(LLM_WADDR(dst_k), 0, dst_k.nSize, devid);
-        if (clear_dst && dst_gid != src_gid && !same_v_buffer)
-            llm_memset(LLM_WADDR(dst_v), 0, dst_v.nSize, devid);
+            const size_t src_tokens_k = (size_t)src_k.nSize / bytes_per_token;
+            const size_t src_tokens_v = (size_t)src_v.nSize / bytes_per_token;
+            const size_t dst_tokens_k = (size_t)dst_k.nSize / bytes_per_token;
+            const size_t dst_tokens_v = (size_t)dst_v.nSize / bytes_per_token;
+            const size_t copy_tokens_k = std::min({(size_t)valid_tokens, src_tokens_k, dst_tokens_k});
+            const size_t copy_tokens_v = std::min({(size_t)valid_tokens, src_tokens_v, dst_tokens_v});
+            const bool same_k_buffer = LLM_WADDR(dst_k) == LLM_RADDR(src_k);
+            const bool same_v_buffer = LLM_WADDR(dst_v) == LLM_RADDR(src_v);
 
-        if (copy_tokens_k > 0 && !same_k_buffer)
-            llm_d2d(LLM_WADDR(dst_k), LLM_RADDR(src_k), copy_tokens_k * bytes_per_token, devid);
-        if (copy_tokens_v > 0 && !same_v_buffer)
-            llm_d2d(LLM_WADDR(dst_v), LLM_RADDR(src_v), copy_tokens_v * bytes_per_token, devid);
+            if (clear_dst && dst_gid != src_gid && !same_k_buffer)
+                llm_memset(LLM_WADDR(dst_k), 0, dst_k.nSize, devid);
+            if (clear_dst && dst_gid != src_gid && !same_v_buffer)
+                llm_memset(LLM_WADDR(dst_v), 0, dst_v.nSize, devid);
+
+            if (copy_tokens_k > 0 && !same_k_buffer)
+                llm_d2d(LLM_WADDR(dst_k), LLM_RADDR(src_k), copy_tokens_k * bytes_per_token, devid);
+            if (copy_tokens_v > 0 && !same_v_buffer)
+                llm_d2d(LLM_WADDR(dst_v), LLM_RADDR(src_v), copy_tokens_v * bytes_per_token, devid);
+        }
     }
 
     bool sync_device_kv_cache_from_decode(int src_decode_grpid,
@@ -2259,10 +2459,13 @@ struct LLM::Impl : public IKvSlotHost {
             const int ng = lyr.layer.get_num_input_groups();
             for (int gid = 0; gid < ng; ++gid)
             {
-                auto &k = lyr.layer.get_input(gid, "K_cache");
-                auto &v = lyr.layer.get_input(gid, "V_cache");
-                llm_memset(LLM_WADDR(k), 0, k.nSize, devid);
-                llm_memset(LLM_WADDR(v), 0, v.nSize, devid);
+                for (int sub = 0; sub < sub_layers_; ++sub)
+                {
+                    auto &k = lyr.layer.get_input(gid, kv_in_k_name(sub));
+                    auto &v = lyr.layer.get_input(gid, kv_in_v_name(sub));
+                    llm_memset(LLM_WADDR(k), 0, k.nSize, devid);
+                    llm_memset(LLM_WADDR(v), 0, v.nSize, devid);
+                }
             }
         }
     }
@@ -2290,10 +2493,13 @@ struct LLM::Impl : public IKvSlotHost {
         const char *dump_dir = std::getenv("AXLLM_DUMP_KV_DIR");
         static int dump_call_idx = 0;
         const int dump_idx = dump_call_idx++;
-        auto dump_blob = [&](int layer, char which, const void *p, size_t n) {
+        auto dump_blob = [&](int layer, int sub, char which, const void *p, size_t n) {
             if (!dump_dir) return;
             char path[512];
-            snprintf(path, sizeof(path), "%s/t%03d_l%02d_%c.bin", dump_dir, dump_idx, layer, which);
+            if (sub_layers_ <= 1)
+                snprintf(path, sizeof(path), "%s/t%03d_l%02d_%c.bin", dump_dir, dump_idx, layer, which);
+            else
+                snprintf(path, sizeof(path), "%s/t%03d_l%02d_s%d_%c.bin", dump_dir, dump_idx, layer, sub, which);
             if (FILE *f = fopen(path, "wb")) { fwrite(p, 1, n, f); fclose(f); }
         };
         uint64_t h = 1469598103934665603ULL;
@@ -2308,32 +2514,35 @@ struct LLM::Impl : public IKvSlotHost {
             auto &lyr = llama_layers[(size_t)m];
             const int devid = LLM_DEVID(lyr);
             const int gid = decode_gid_for_layer(m, decode_grpid);
-            auto &t_k = lyr.layer.get_input(gid, "K_cache");
-            auto &t_v = lyr.layer.get_input(gid, "V_cache");
-            size_t k_elems, v_elems;
-            if (is_linear_layer(m))
+            for (int sub = 0; sub < sub_layers_; ++sub)
             {
-                k_elems = (size_t)t_k.nSize / sizeof(unsigned short);
-                v_elems = (size_t)t_v.nSize / sizeof(unsigned short);
-            }
-            else
-            {
-                const size_t layer_kv = (size_t)kv_cache_size_for_layer(m);
-                k_elems = v_elems = (size_t)std::max(0, precompute_len) * layer_kv;
-            }
-            if (k_elems)
-            {
-                tmp.resize(k_elems);
-                llm_d2h(tmp.data(), LLM_RADDR(t_k), std::min(k_elems * sizeof(unsigned short), (size_t)t_k.nSize), devid);
-                fold(tmp.data(), k_elems * sizeof(unsigned short));
-                dump_blob(m, 'k', tmp.data(), k_elems * sizeof(unsigned short));
-            }
-            if (v_elems)
-            {
-                tmp.resize(v_elems);
-                llm_d2h(tmp.data(), LLM_RADDR(t_v), std::min(v_elems * sizeof(unsigned short), (size_t)t_v.nSize), devid);
-                fold(tmp.data(), v_elems * sizeof(unsigned short));
-                dump_blob(m, 'v', tmp.data(), v_elems * sizeof(unsigned short));
+                auto &t_k = lyr.layer.get_input(gid, kv_in_k_name(sub));
+                auto &t_v = lyr.layer.get_input(gid, kv_in_v_name(sub));
+                size_t k_elems, v_elems;
+                if (is_linear_layer(m))
+                {
+                    k_elems = (size_t)t_k.nSize / sizeof(unsigned short);
+                    v_elems = (size_t)t_v.nSize / sizeof(unsigned short);
+                }
+                else
+                {
+                    const size_t layer_kv = (size_t)kv_cache_size_for_layer(m);
+                    k_elems = v_elems = (size_t)std::max(0, precompute_len) * layer_kv;
+                }
+                if (k_elems)
+                {
+                    tmp.resize(k_elems);
+                    llm_d2h(tmp.data(), LLM_RADDR(t_k), std::min(k_elems * sizeof(unsigned short), (size_t)t_k.nSize), devid);
+                    fold(tmp.data(), k_elems * sizeof(unsigned short));
+                    dump_blob(m, sub, 'k', tmp.data(), k_elems * sizeof(unsigned short));
+                }
+                if (v_elems)
+                {
+                    tmp.resize(v_elems);
+                    llm_d2h(tmp.data(), LLM_RADDR(t_v), std::min(v_elems * sizeof(unsigned short), (size_t)t_v.nSize), devid);
+                    fold(tmp.data(), v_elems * sizeof(unsigned short));
+                    dump_blob(m, sub, 'v', tmp.data(), v_elems * sizeof(unsigned short));
+                }
             }
         }
         return h;
