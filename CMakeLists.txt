@@ -433,4 +433,10 @@ add_executable(media_history_test
 target_include_directories(media_history_test PRIVATE src/runner)
 install(TARGETS media_history_test DESTINATION bin)
 
+# Pure BF16 postprocess (NEON/scalar equivalence) & KV tensor-name helper test.
+add_executable(postprocess_bf16_test
+    tools/postprocess_bf16_test.cpp)
+target_include_directories(postprocess_bf16_test PRIVATE src/runner)
+install(TARGETS postprocess_bf16_test DESTINATION bin)
+
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/scripts/ DESTINATION bin/scripts)
