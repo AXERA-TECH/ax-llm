@@ -30,6 +30,30 @@ typedef struct
     void *pVirAddr;
 } ax_runner_tensor_t;
 
+// Match unindexed ("K_cache"/"V_cache") and packed multi-layer ("K_cache_0",
+// "V_cache_1", ...) KV-cache input tensor names. Output tensors such as
+// "K_cache_out" / "K_cache_out_0" do not match.
+inline bool is_kv_cache_tensor_name(const std::string &name)
+{
+    if (name == "K_cache" || name == "V_cache")
+        return true;
+    auto has_digits_after = [](const std::string &s, size_t prefix_len) {
+        if (s.size() <= prefix_len)
+            return false;
+        for (size_t i = prefix_len; i < s.size(); ++i)
+        {
+            if (s[i] < '0' || s[i] > '9')
+                return false;
+        }
+        return true;
+    };
+    if (name.rfind("K_cache_", 0) == 0 && has_digits_after(name, 8))
+        return true;
+    if (name.rfind("V_cache_", 0) == 0 && has_digits_after(name, 8))
+        return true;
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // ax_runner_base — 统一基类
 //

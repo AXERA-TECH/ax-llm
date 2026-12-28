@@ -161,7 +161,7 @@ int ax_runner_ax650::sub_init()
     mgroup_input_tensors.resize(io_count);
     mgroup_output_tensors.resize(io_count);
 
-    std::vector<std::string> skip_alloc_names = {"K_cache", "V_cache"};
+    std::vector<std::string> skip_alloc_names;
     // 1. 分配 IO 资源
     for (size_t grpid = 0; grpid < io_count; grpid++)
     {
@@ -190,6 +190,15 @@ int ax_runner_ax650::sub_init()
             ret = prepare_io_with_alloc(io_info,
                                         &m_handle->io_data[grpid],
                                         {AX_ENGINE_ABST_DEFAULT, AX_ENGINE_ABST_CACHED});
+            if (ret == 0 && io_info)
+            {
+                for (size_t i = 0; i < io_info->nInputSize; ++i)
+                {
+                    const char *name = io_info->pInputs[i].pName;
+                    if (name && is_kv_cache_tensor_name(name))
+                        skip_alloc_names.emplace_back(name);
+                }
+            }
         }
         else if (grpid == io_count - 1)
         {
@@ -203,12 +212,10 @@ int ax_runner_ax650::sub_init()
             return ret;
     }
 
-    // Ensure shared K_cache/V_cache buffers are large enough for the maximum group.
-    // Some models have multiple decode groups (2k/4k/8k/16k) where group 0 is not the largest.
-    // We share KV buffers across groups to save memory, so allocate KV based on max required size.
+    // Ensure every K_cache[_j]/V_cache[_j] buffer is allocated independently and
+    // sized for the maximum shape group, without aliasing distinct sub-layers.
     {
-        size_t max_k_bytes = 0;
-        size_t max_v_bytes = 0;
+        std::map<std::string, size_t> max_kv_bytes;
         for (size_t grpid = 0; grpid < m_handle->io_info.size(); ++grpid)
         {
             auto *info = m_handle->io_info[grpid];
@@ -217,8 +224,12 @@ int ax_runner_ax650::sub_init()
             {
                 const char *name = info->pInputs[i].pName;
                 if (!name) continue;
-                if (0 == strcmp(name, "K_cache")) max_k_bytes = std::max(max_k_bytes, (size_t)info->pInputs[i].nSize);
-                else if (0 == strcmp(name, "V_cache")) max_v_bytes = std::max(max_v_bytes, (size_t)info->pInputs[i].nSize);
+                const std::string sname(name);
+                if (is_kv_cache_tensor_name(sname))
+                {
+                    auto &cur = max_kv_bytes[sname];
+                    cur = std::max(cur, (size_t)info->pInputs[i].nSize);
+                }
             }
         }
 
@@ -263,6 +274,10 @@ int ax_runner_ax650::sub_init()
                 }
                 buf.nSize = (AX_U32)want_bytes;
                 memset(buf.pVirAddr, 0, want_bytes);
+                if (!force_uncached)
+                {
+                    AX_SYS_MflushCache((AX_U64)buf.phyAddr, buf.pVirAddr, (AX_U32)want_bytes);
+                }
                 ALOGD("realloc %s buffer: group0_size=%u -> max_group_size=%zu", name, old_size, want_bytes);
                 return 0;
             }
@@ -271,10 +286,11 @@ int ax_runner_ax650::sub_init()
             return 0;
         };
 
-        int ret = realloc_kv_if_needed("K_cache", max_k_bytes);
-        if (ret != 0) return ret;
-        ret = realloc_kv_if_needed("V_cache", max_v_bytes);
-        if (ret != 0) return ret;
+        for (const auto &kv : max_kv_bytes)
+        {
+            int ret = realloc_kv_if_needed(kv.first.c_str(), kv.second);
+            if (ret != 0) return ret;
+        }
     }
 
     // 2. Share skipped KV inputs across groups.
@@ -841,7 +857,15 @@ size_t ax_runner_ax650::kv_cache_slots_prepare()
         return 0;
 
     const int ngrp = (int)m_handle->io_data.size();
-    const std::vector<std::string> kv_names = {"K_cache", "V_cache"};
+    std::vector<std::string> kv_names;
+    if (!mgroup_input_tensors.empty())
+    {
+        for (const auto &t : mgroup_input_tensors[0])
+        {
+            if (is_kv_cache_tensor_name(t.sName))
+                kv_names.push_back(t.sName);
+        }
+    }
     size_t per_slot_bytes = 0;
     for (const auto &name : kv_names)
     {

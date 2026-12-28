@@ -102,36 +102,39 @@ int LLM::Impl::GenerateKVCachePrefill(std::vector<int> &_token_ids,
             if (!ensure_layer_loaded(m)) return -1;
             lyr.layer.inference(layer_prefill_grpid);
             const int layer_decode_grpid = decode_gid_for_layer(m, prefill_decode_grpid);
-            auto &dec_k  = lyr.layer.get_input(layer_decode_grpid, "K_cache");
-            auto &dec_v  = lyr.layer.get_input(layer_decode_grpid, "V_cache");
             const int layer_kv = kv_cache_size_for_layer(m);
             if (is_linear_layer(m))
             {
-                (void)dec_k;
-                (void)dec_v;
                 if (!sync_linear_input_state_from_group(m, lyr.layer, layer_prefill_grpid, devid, true)) return -1;
             }
             else
             {
-                auto &out_k  = lyr.layer.get_output(layer_prefill_grpid, "K_cache_out");
-                auto &out_v  = lyr.layer.get_output(layer_prefill_grpid, "V_cache_out");
                 const int kv_off = history_len * layer_kv;
                 const size_t kv_sz = (size_t)input_num_token * (size_t)layer_kv * sizeof(unsigned short);
-                llm_d2d((unsigned short *)LLM_WADDR(dec_k) + kv_off, LLM_RADDR(out_k), kv_sz, devid);
-                llm_d2d((unsigned short *)LLM_WADDR(dec_v) + kv_off, LLM_RADDR(out_v), kv_sz, devid);
-
                 const int ng = (int)lyr.layer.get_num_input_groups();
                 const int max_gid = std::min(max_prefill_gid, ng - 1);
-                for (int gid = layer_prefill_grpid + 1; gid <= max_gid; ++gid)
+                for (int sub = 0; sub < sub_layers_; ++sub)
                 {
-                    auto &gk = lyr.layer.get_input(gid, "K_cache");
-                    auto &gv = lyr.layer.get_input(gid, "V_cache");
-                    const int cap_tokens_k = (int)(gk.nSize / (size_t)(layer_kv * (int)sizeof(unsigned short)));
-                    const int cap_tokens_v = (int)(gv.nSize / (size_t)(layer_kv * (int)sizeof(unsigned short)));
-                    if (history_len + input_num_token <= cap_tokens_k)
-                        llm_d2d((unsigned short *)LLM_WADDR(gk) + kv_off, LLM_RADDR(out_k), kv_sz, devid);
-                    if (history_len + input_num_token <= cap_tokens_v)
-                        llm_d2d((unsigned short *)LLM_WADDR(gv) + kv_off, LLM_RADDR(out_v), kv_sz, devid);
+                    const std::string in_kn = kv_in_k_name(sub);
+                    const std::string in_vn = kv_in_v_name(sub);
+                    auto &dec_k  = lyr.layer.get_input(layer_decode_grpid, in_kn);
+                    auto &dec_v  = lyr.layer.get_input(layer_decode_grpid, in_vn);
+                    auto &out_k  = lyr.layer.get_output(layer_prefill_grpid, kv_out_k_name(sub));
+                    auto &out_v  = lyr.layer.get_output(layer_prefill_grpid, kv_out_v_name(sub));
+                    llm_d2d((unsigned short *)LLM_WADDR(dec_k) + kv_off, LLM_RADDR(out_k), kv_sz, devid);
+                    llm_d2d((unsigned short *)LLM_WADDR(dec_v) + kv_off, LLM_RADDR(out_v), kv_sz, devid);
+
+                    for (int gid = layer_prefill_grpid + 1; gid <= max_gid; ++gid)
+                    {
+                        auto &gk = lyr.layer.get_input(gid, in_kn);
+                        auto &gv = lyr.layer.get_input(gid, in_vn);
+                        const int cap_tokens_k = (int)(gk.nSize / (size_t)(layer_kv * (int)sizeof(unsigned short)));
+                        const int cap_tokens_v = (int)(gv.nSize / (size_t)(layer_kv * (int)sizeof(unsigned short)));
+                        if (LLM_WADDR(gk) != LLM_WADDR(dec_k) && history_len + input_num_token <= cap_tokens_k)
+                            llm_d2d((unsigned short *)LLM_WADDR(gk) + kv_off, LLM_RADDR(out_k), kv_sz, devid);
+                        if (LLM_WADDR(gv) != LLM_WADDR(dec_v) && history_len + input_num_token <= cap_tokens_v)
+                            llm_d2d((unsigned short *)LLM_WADDR(gv) + kv_off, LLM_RADDR(out_v), kv_sz, devid);
+                    }
                 }
             }
             auto &t_out = lyr.layer.get_output(layer_prefill_grpid, "output"); llm_d2h(embed_tmp.data(), LLM_RADDR(t_out), std::min((size_t)t_out.nSize, embed_tmp.size() * sizeof(unsigned short)), devid);
@@ -142,8 +145,8 @@ int LLM::Impl::GenerateKVCachePrefill(std::vector<int> &_token_ids,
     {
         auto &lyr = llama_layers[i]; int devid = LLM_DEVID(lyr);
         const int layer_decode_grpid = decode_gid_for_layer(i, prefill_decode_grpid);
-        auto &t_k = lyr.layer.get_input(layer_decode_grpid, "K_cache");
-        auto &t_v = lyr.layer.get_input(layer_decode_grpid, "V_cache");
+        auto &t_k = lyr.layer.get_input(layer_decode_grpid, kv_in_k_name(0));
+        auto &t_v = lyr.layer.get_input(layer_decode_grpid, kv_in_v_name(0));
         if (is_linear_layer(i))
         {
             k_caches[i].resize((size_t)t_k.nSize / sizeof(unsigned short));
@@ -482,10 +485,10 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
             {
                 auto &src_layer = llama_layers[(size_t)shared_src];
                 const int src_decode_grpid = decode_gid_for_layer(shared_src, decode_grpid);
-                auto &src_k = src_layer.layer.get_input(src_decode_grpid, "K_cache");
-                auto &src_v = src_layer.layer.get_input(src_decode_grpid, "V_cache");
-                auto &dst_k = lyr.layer.get_input(layer_prefill_grpid, "K_cache");
-                auto &dst_v = lyr.layer.get_input(layer_prefill_grpid, "V_cache");
+                auto &src_k = src_layer.layer.get_input(src_decode_grpid, kv_in_k_name(0));
+                auto &src_v = src_layer.layer.get_input(src_decode_grpid, kv_in_v_name(0));
+                auto &dst_k = lyr.layer.get_input(layer_prefill_grpid, kv_in_k_name(0));
+                auto &dst_v = lyr.layer.get_input(layer_prefill_grpid, kv_in_v_name(0));
                 const int layer_kv = kv_cache_size_for_layer(m);
                 copy_shared_prefill_cache(dst_k,
                                           src_k,
@@ -570,12 +573,8 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
                 {
                 }
             }
-            auto &dec_k = lyr.layer.get_input(layer_decode_grpid, "K_cache");
-            auto &dec_v = lyr.layer.get_input(layer_decode_grpid, "V_cache");
             if (linear_prefill)
             {
-                (void)dec_k;
-                (void)dec_v;
                 if (!sync_linear_input_state_from_group(m, lyr.layer, layer_prefill_grpid, devid, true))
                 {
                     set_last_error("模型运行失败，请重新尝试。");
@@ -585,13 +584,9 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
             }
             else
             {
-                auto &out_k = lyr.layer.get_output(layer_prefill_grpid, "K_cache_out");
-                auto &out_v = lyr.layer.get_output(layer_prefill_grpid, "V_cache_out");
                 const int layer_kv = kv_cache_size_for_layer(m);
                 int kv_off = history_len * layer_kv;
                 size_t kv_sz = (size_t)input_num_token * (size_t)layer_kv * sizeof(unsigned short);
-                llm_d2d((unsigned short *)LLM_WADDR(dec_k) + kv_off, LLM_RADDR(out_k), kv_sz, devid);
-                llm_d2d((unsigned short *)LLM_WADDR(dec_v) + kv_off, LLM_RADDR(out_v), kv_sz, devid);
                 std::vector<int> future_prefill_gids;
                 future_prefill_gids.reserve((size_t)std::max(0, prefill_split_num - p - 1));
                 for (int q = p + 1; q < prefill_split_num; ++q)
@@ -600,16 +595,26 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
                     if (std::find(future_prefill_gids.begin(), future_prefill_gids.end(), future_gid) == future_prefill_gids.end())
                         future_prefill_gids.push_back(future_gid);
                 }
-                for (const int gid : future_prefill_gids) {
-                    auto &gk = lyr.layer.get_input(gid, "K_cache");
-                    auto &gv = lyr.layer.get_input(gid, "V_cache");
-                    const int cap_tokens_k = (int)(gk.nSize / (size_t)(layer_kv * (int)sizeof(unsigned short)));
-                    const int cap_tokens_v = (int)(gv.nSize / (size_t)(layer_kv * (int)sizeof(unsigned short)));
-                    if (kv_off / layer_kv + input_num_token <= cap_tokens_k) {
-                        llm_d2d((unsigned short *)LLM_WADDR(gk) + kv_off, LLM_RADDR(out_k), kv_sz, devid);
-                    }
-                    if (kv_off / layer_kv + input_num_token <= cap_tokens_v) {
-                        llm_d2d((unsigned short *)LLM_WADDR(gv) + kv_off, LLM_RADDR(out_v), kv_sz, devid);
+                for (int sub = 0; sub < sub_layers_; ++sub)
+                {
+                    const std::string in_kn = kv_in_k_name(sub);
+                    const std::string in_vn = kv_in_v_name(sub);
+                    auto &dec_k = lyr.layer.get_input(layer_decode_grpid, in_kn);
+                    auto &dec_v = lyr.layer.get_input(layer_decode_grpid, in_vn);
+                    auto &out_k = lyr.layer.get_output(layer_prefill_grpid, kv_out_k_name(sub));
+                    auto &out_v = lyr.layer.get_output(layer_prefill_grpid, kv_out_v_name(sub));
+                    llm_d2d((unsigned short *)LLM_WADDR(dec_k) + kv_off, LLM_RADDR(out_k), kv_sz, devid);
+                    llm_d2d((unsigned short *)LLM_WADDR(dec_v) + kv_off, LLM_RADDR(out_v), kv_sz, devid);
+                    for (const int gid : future_prefill_gids)
+                    {
+                        auto &gk = lyr.layer.get_input(gid, in_kn);
+                        auto &gv = lyr.layer.get_input(gid, in_vn);
+                        const int cap_tokens_k = (int)(gk.nSize / (size_t)(layer_kv * (int)sizeof(unsigned short)));
+                        const int cap_tokens_v = (int)(gv.nSize / (size_t)(layer_kv * (int)sizeof(unsigned short)));
+                        if (LLM_WADDR(gk) != LLM_WADDR(dec_k) && kv_off / layer_kv + input_num_token <= cap_tokens_k)
+                            llm_d2d((unsigned short *)LLM_WADDR(gk) + kv_off, LLM_RADDR(out_k), kv_sz, devid);
+                        if (LLM_WADDR(gv) != LLM_WADDR(dec_v) && kv_off / layer_kv + input_num_token <= cap_tokens_v)
+                            llm_d2d((unsigned short *)LLM_WADDR(gv) + kv_off, LLM_RADDR(out_v), kv_sz, devid);
                     }
                 }
             }
@@ -812,15 +817,15 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
         {
             if (b_stop.load(std::memory_order_relaxed)) break; auto &lyr = llama_layers[m]; int devid = lyr.layer.get_devid();
             const int layer_decode_grpid = decode_gid_for_layer(m, decode_grpid);
-            auto &in_k = lyr.layer.get_input(layer_decode_grpid, "K_cache");
-            auto &in_v = lyr.layer.get_input(layer_decode_grpid, "V_cache");
             const int shared_src = shared_kv_source_for_layer(m);
             if (shared_src >= 0)
             {
+                auto &in_k = lyr.layer.get_input(layer_decode_grpid, kv_in_k_name(0));
+                auto &in_v = lyr.layer.get_input(layer_decode_grpid, kv_in_v_name(0));
                 auto &src_layer = llama_layers[(size_t)shared_src];
                 const int src_decode_grpid = decode_gid_for_layer(shared_src, decode_grpid);
-                auto &src_k = src_layer.layer.get_input(src_decode_grpid, "K_cache");
-                auto &src_v = src_layer.layer.get_input(src_decode_grpid, "V_cache");
+                auto &src_k = src_layer.layer.get_input(src_decode_grpid, kv_in_k_name(0));
+                auto &src_v = src_layer.layer.get_input(src_decode_grpid, kv_in_v_name(0));
                 const int layer_kv = kv_cache_size_for_layer(m);
                 const size_t dst_tokens = (size_t)in_k.nSize / sizeof(unsigned short) / (size_t)std::max(1, layer_kv);
                 const size_t visible_past = std::min((size_t)kv_slot, dst_tokens > 0 ? (dst_tokens - 1) : 0);
@@ -886,12 +891,10 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
             }
             if (!ensure_layer_loaded(m)) return final_out;
             const bool kv_direct = !is_linear_layer(m) && shared_src < 0 &&
-                                   decode_kv_bind_slot(m, layer_decode_grpid, in_k, in_v, kv_slot);
+                                   decode_kv_bind_slot(m, layer_decode_grpid, kv_slot);
             lyr.layer.inference(layer_decode_grpid);
             if (is_linear_layer(m))
             {
-                (void)in_k;
-                (void)in_v;
                 if (!sync_linear_input_state_from_group(m, lyr.layer, layer_decode_grpid, devid, false))
                 {
                     set_last_error("模型运行失败，请重新尝试。");
@@ -899,33 +902,39 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
                     return final_out;
                 }
             }
-            else
+            else if (shared_src >= 0)
             {
-                auto &out_k = lyr.layer.get_output(layer_decode_grpid, "K_cache_out"); auto &out_v = lyr.layer.get_output(layer_decode_grpid, "V_cache_out");
+                auto &in_k = lyr.layer.get_input(layer_decode_grpid, kv_in_k_name(0));
+                auto &in_v = lyr.layer.get_input(layer_decode_grpid, kv_in_v_name(0));
                 const int layer_kv = kv_cache_size_for_layer(m);
-                if (shared_src >= 0)
+                const size_t dst_tokens = (size_t)in_k.nSize / sizeof(unsigned short) / (size_t)std::max(1, layer_kv);
+                if (dst_tokens > 0)
                 {
-                    const size_t dst_tokens = (size_t)in_k.nSize / sizeof(unsigned short) / (size_t)std::max(1, layer_kv);
-                    if (dst_tokens > 0)
-                    {
-                        const size_t cur_off = (size_t)kv_slot * (size_t)layer_kv;
-                        const size_t tail_off = (dst_tokens - 1) * (size_t)layer_kv;
-                        const size_t copy_bytes = sizeof(unsigned short) * (size_t)layer_kv;
-                        // Shared-KV layers consume the source layer's KV. Preserve that
-                        // source KV in the past slot; their own K_cache_out is not the
-                        // cache that should be visible to the next decode token.
-                        llm_d2d((unsigned short *)LLM_WADDR(in_k) + cur_off,
-                                (unsigned short *)LLM_RADDR(in_k) + tail_off,
-                                copy_bytes,
-                                devid);
-                        llm_d2d((unsigned short *)LLM_WADDR(in_v) + cur_off,
-                                (unsigned short *)LLM_RADDR(in_v) + tail_off,
-                                copy_bytes,
-                                devid);
-                    }
+                    const size_t cur_off = (size_t)kv_slot * (size_t)layer_kv;
+                    const size_t tail_off = (dst_tokens - 1) * (size_t)layer_kv;
+                    const size_t copy_bytes = sizeof(unsigned short) * (size_t)layer_kv;
+                    // Shared-KV layers consume the source layer's KV. Preserve that
+                    // source KV in the past slot; their own K_cache_out is not the
+                    // cache that should be visible to the next decode token.
+                    llm_d2d((unsigned short *)LLM_WADDR(in_k) + cur_off,
+                            (unsigned short *)LLM_RADDR(in_k) + tail_off,
+                            copy_bytes,
+                            devid);
+                    llm_d2d((unsigned short *)LLM_WADDR(in_v) + cur_off,
+                            (unsigned short *)LLM_RADDR(in_v) + tail_off,
+                            copy_bytes,
+                            devid);
                 }
-                else if (!kv_direct)
+            }
+            else if (!kv_direct)
+            {
+                const int layer_kv = kv_cache_size_for_layer(m);
+                for (int sub = 0; sub < sub_layers_; ++sub)
                 {
+                    auto &in_k = lyr.layer.get_input(layer_decode_grpid, kv_in_k_name(sub));
+                    auto &in_v = lyr.layer.get_input(layer_decode_grpid, kv_in_v_name(sub));
+                    auto &out_k = lyr.layer.get_output(layer_decode_grpid, kv_out_k_name(sub));
+                    auto &out_v = lyr.layer.get_output(layer_decode_grpid, kv_out_v_name(sub));
                     llm_d2d((unsigned short *)LLM_WADDR(in_k) + kv_slot * layer_kv, LLM_RADDR(out_k), std::min((size_t)out_k.nSize, (size_t)layer_kv * sizeof(unsigned short)), devid);
                     llm_d2d((unsigned short *)LLM_WADDR(in_v) + kv_slot * layer_kv, LLM_RADDR(out_v), std::min((size_t)out_v.nSize, (size_t)layer_kv * sizeof(unsigned short)), devid);
                 }
@@ -960,16 +969,16 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
         {
             if (b_stop.load(std::memory_order_relaxed)) break; auto &lyr = llama_layers[m];
             const int layer_decode_grpid = decode_gid_for_layer(m, decode_grpid);
-            auto &in_k = lyr.layer.get_input(layer_decode_grpid, "K_cache"); auto *in_k_ptr = (unsigned short *)in_k.pVirAddr;
-            auto &in_v = lyr.layer.get_input(layer_decode_grpid, "V_cache"); auto *in_v_ptr = (unsigned short *)in_v.pVirAddr;
             const int shared_src = shared_kv_source_for_layer(m);
             const auto shared_t0 = decode_profile_enabled ? DecodeClock::now() : DecodeClock::time_point{};
             if (shared_src >= 0)
             {
+                auto &in_k = lyr.layer.get_input(layer_decode_grpid, kv_in_k_name(0)); auto *in_k_ptr = (unsigned short *)in_k.pVirAddr;
+                auto &in_v = lyr.layer.get_input(layer_decode_grpid, kv_in_v_name(0)); auto *in_v_ptr = (unsigned short *)in_v.pVirAddr;
                 auto &src_layer = llama_layers[(size_t)shared_src];
                 const int src_decode_grpid = decode_gid_for_layer(shared_src, decode_grpid);
-                auto &src_k = src_layer.layer.get_input(src_decode_grpid, "K_cache");
-                auto &src_v = src_layer.layer.get_input(src_decode_grpid, "V_cache");
+                auto &src_k = src_layer.layer.get_input(src_decode_grpid, kv_in_k_name(0));
+                auto &src_v = src_layer.layer.get_input(src_decode_grpid, kv_in_v_name(0));
                 const int layer_kv = kv_cache_size_for_layer(m);
                 const size_t dst_tokens = (size_t)in_k.nSize / sizeof(unsigned short) / (size_t)std::max(1, layer_kv);
                 if (need_full_shared_sync)
@@ -1057,8 +1066,6 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
             const auto out_t0 = decode_profile_enabled ? DecodeClock::now() : DecodeClock::time_point{};
             if (is_linear_layer(m))
             {
-                (void)in_k;
-                (void)in_v;
                 if (!sync_linear_input_state_from_group(m, lyr.layer, layer_decode_grpid, 0, false))
                 {
                     set_last_error("模型运行失败，请重新尝试。");
@@ -1066,42 +1073,46 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
                     return final_out;
                 }
             }
+            else if (shared_src >= 0)
+            {
+                auto &in_k = lyr.layer.get_input(layer_decode_grpid, kv_in_k_name(0)); auto *in_k_ptr = (unsigned short *)in_k.pVirAddr;
+                auto &in_v = lyr.layer.get_input(layer_decode_grpid, kv_in_v_name(0)); auto *in_v_ptr = (unsigned short *)in_v.pVirAddr;
+                const int layer_kv = kv_cache_size_for_layer(m);
+                const size_t dst_tokens = (size_t)in_k.nSize / sizeof(unsigned short) / (size_t)std::max(1, layer_kv);
+                if (dst_tokens > 0)
+                {
+                    const size_t cur_off = (size_t)kv_slot * (size_t)layer_kv;
+                    const size_t tail_off = (dst_tokens - 1) * (size_t)layer_kv;
+                    // See the AXCL branch above: shared layers must retain the
+                    // source layer KV in their visible past cache.
+#ifndef USE_AXCL
+                    // K/V_cache skip the runner's auto-flush: invalidate the
+                    // KV rows being read, clean the rows written (registry).
+                    CmmFlushRegistry::instance().invalidate_read(in_k_ptr + tail_off, sizeof(unsigned short) * (size_t)layer_kv);
+                    CmmFlushRegistry::instance().invalidate_read(in_v_ptr + tail_off, sizeof(unsigned short) * (size_t)layer_kv);
+#endif
+                    memcpy(in_k_ptr + cur_off, in_k_ptr + tail_off, sizeof(unsigned short) * (size_t)layer_kv);
+                    memcpy(in_v_ptr + cur_off, in_v_ptr + tail_off, sizeof(unsigned short) * (size_t)layer_kv);
+#ifndef USE_AXCL
+                    CmmFlushRegistry::instance().flush_written(in_k_ptr + cur_off, sizeof(unsigned short) * (size_t)layer_kv);
+                    CmmFlushRegistry::instance().flush_written(in_v_ptr + cur_off, sizeof(unsigned short) * (size_t)layer_kv);
+#endif
+                }
+            }
             else
             {
-                auto &out_k = lyr.layer.get_output(layer_decode_grpid, "K_cache_out");
-                auto &out_v = lyr.layer.get_output(layer_decode_grpid, "V_cache_out");
                 const int layer_kv = kv_cache_size_for_layer(m);
-                if (shared_src >= 0)
+                for (int sub = 0; sub < sub_layers_; ++sub)
                 {
-                    const size_t dst_tokens = (size_t)in_k.nSize / sizeof(unsigned short) / (size_t)std::max(1, layer_kv);
-                    if (dst_tokens > 0)
-                    {
-                        const size_t cur_off = (size_t)kv_slot * (size_t)layer_kv;
-                        const size_t tail_off = (dst_tokens - 1) * (size_t)layer_kv;
-                        // See the AXCL branch above: shared layers must retain the
-                        // source layer KV in their visible past cache.
+                    auto &in_k = lyr.layer.get_input(layer_decode_grpid, kv_in_k_name(sub)); auto *in_k_ptr = (unsigned short *)in_k.pVirAddr;
+                    auto &in_v = lyr.layer.get_input(layer_decode_grpid, kv_in_v_name(sub)); auto *in_v_ptr = (unsigned short *)in_v.pVirAddr;
+                    auto &out_k = lyr.layer.get_output(layer_decode_grpid, kv_out_k_name(sub));
+                    auto &out_v = lyr.layer.get_output(layer_decode_grpid, kv_out_v_name(sub));
+                    memcpy(in_k_ptr + kv_slot * layer_kv, out_k.pVirAddr, sizeof(unsigned short) * (size_t)layer_kv);
+                    memcpy(in_v_ptr + kv_slot * layer_kv, out_v.pVirAddr, sizeof(unsigned short) * (size_t)layer_kv);
 #ifndef USE_AXCL
-                        // K/V_cache skip the runner's auto-flush: invalidate the
-                        // KV rows being read, clean the rows written (registry).
-                        CmmFlushRegistry::instance().invalidate_read(in_k_ptr + tail_off, sizeof(unsigned short) * (size_t)layer_kv);
-                        CmmFlushRegistry::instance().invalidate_read(in_v_ptr + tail_off, sizeof(unsigned short) * (size_t)layer_kv);
-#endif
-                        memcpy(in_k_ptr + cur_off, in_k_ptr + tail_off, sizeof(unsigned short) * (size_t)layer_kv);
-                        memcpy(in_v_ptr + cur_off, in_v_ptr + tail_off, sizeof(unsigned short) * (size_t)layer_kv);
-#ifndef USE_AXCL
-                        CmmFlushRegistry::instance().flush_written(in_k_ptr + cur_off, sizeof(unsigned short) * (size_t)layer_kv);
-                        CmmFlushRegistry::instance().flush_written(in_v_ptr + cur_off, sizeof(unsigned short) * (size_t)layer_kv);
-#endif
-                    }
-                }
-                else
-                {
-                    memcpy(in_k_ptr + kv_slot * layer_kv, out_k.pVirAddr, sizeof(unsigned short) * layer_kv);
-                    memcpy(in_v_ptr + kv_slot * layer_kv, out_v.pVirAddr, sizeof(unsigned short) * layer_kv);
-#ifndef USE_AXCL
-                    // Bare-memcpy writeback path (embed Run): without these the
-                    // rows sit dirty in CPU cache and the NPU reads stale memory
-                    // nondeterministically (multi-slot golden drift, row-level).
+                    // Bare-memcpy writeback path: without these the rows sit dirty
+                    // in CPU cache and the NPU reads stale memory nondeterministically.
                     CmmFlushRegistry::instance().flush_written(in_k_ptr + kv_slot * layer_kv, sizeof(unsigned short) * (size_t)layer_kv);
                     CmmFlushRegistry::instance().flush_written(in_v_ptr + kv_slot * layer_kv, sizeof(unsigned short) * (size_t)layer_kv);
 #endif
