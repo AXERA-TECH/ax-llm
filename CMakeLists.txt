@@ -405,6 +405,11 @@ target_include_directories(kv_slot_select_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(kv_slot_select_test tokenizer)
 install(TARGETS kv_slot_select_test DESTINATION bin)
 
+# Pure KV reuse rollback and AXCL/AX650 decode_kv_direct policy unit test.
+add_executable(kv_prefill_rollback_test tools/kv_prefill_rollback_test.cpp)
+target_include_directories(kv_prefill_rollback_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+install(TARGETS kv_prefill_rollback_test DESTINATION bin)
+
 # Vision preprocessing layout regression test (host-runnable; no HW required).
 # Guards the Qwen-VL patchifier (Qwen2VideoProcessor) against channel-planar
 # layout regressions that scramble the vision encoder input.

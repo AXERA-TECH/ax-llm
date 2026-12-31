@@ -100,7 +100,13 @@ int LLM::Impl::GenerateKVCachePrefill(std::vector<int> &_token_ids,
             }
             auto &t_in = lyr.layer.get_input(layer_prefill_grpid, "input"); llm_h2d(LLM_WADDR(t_in), embed_tmp.data(), std::min((size_t)t_in.nSize, embed_tmp.size() * sizeof(unsigned short)), devid);
             if (!ensure_layer_loaded(m)) return -1;
-            lyr.layer.inference(layer_prefill_grpid);
+            const int infer_ret = lyr.layer.inference(layer_prefill_grpid);
+            if (infer_ret != 0)
+            {
+                ALOGE("GenerateKVCachePrefill layer %d gid=%d inference failed: 0x%x", m, layer_prefill_grpid, infer_ret);
+                set_last_error("模型推理失败，请重新尝试。");
+                return -1;
+            }
             const int layer_decode_grpid = decode_gid_for_layer(m, prefill_decode_grpid);
             const int layer_kv = kv_cache_size_for_layer(m);
             if (is_linear_layer(m))
@@ -404,6 +410,8 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
                       layer_prefill_grpid,
                       history_len,
                       layer_kv_cache_num);
+                set_context_limit_error();
+                ResetKVCache();
                 return final_out;
             }
             if (layer_prefill_grpid != prefill_grpid)
@@ -529,7 +537,12 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
                         std::min((size_t)t_per_layer->nSize, per_layer_tmp.size() * sizeof(unsigned short)),
                         devid);
             }
-            if (!ensure_layer_loaded(m)) return final_out;
+            if (!ensure_layer_loaded(m))
+            {
+                if (get_last_error().empty()) set_last_error("模型加载失败，请重新尝试。");
+                ResetKVCache();
+                return final_out;
+            }
             if (debug_prefill)
             {
                 ALOGI("prefill layer %d begin: gid=%d devid=%d input_tokens=%d history_len=%d layer_kv_cache_num=%d",
@@ -547,7 +560,9 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
             const int infer_ret = lyr.layer.inference(layer_prefill_grpid);
             if (infer_ret != 0)
             {
-                ALOGW("prefill layer %d gid=%d inference failed: 0x%x", m, layer_prefill_grpid, infer_ret);
+                ALOGE("prefill layer %d gid=%d inference failed: 0x%x; resetting KV cache", m, layer_prefill_grpid, infer_ret);
+                set_last_error("模型推理失败，请重新尝试。");
+                ResetKVCache();
                 return final_out;
             }
             if (debug_prefill) ALOGI("prefill layer %d inference done", m);
@@ -669,6 +684,13 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
         if (p == prefill_split_num - 1)
             memcpy(embed.data(), embed_tmp.data() + (input_embed_num - p * _attr.prefill_token_num - 1) * _attr.tokens_embed_size, _attr.tokens_embed_size * sizeof(unsigned short));
     }
+    if (b_stop.load(std::memory_order_relaxed))
+    {
+        ALOGW("prefill aborted before completion; resetting KV cache");
+        last_finish_reason_ = "abort";
+        ResetKVCache();
+        return final_out;
+    }
 
     int next_token = -1; t_cqdm cqdm = create_cqdm(_attr.max_token_len, 32);
     bool b_hit_eos = false;
@@ -692,7 +714,14 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
         dump_hidden_trace("post_input_hidden", 0, embed.data(), _attr.tokens_embed_size);
         llm_h2d(LLM_WADDR(t_in), embed.data(), embed.size() * sizeof(unsigned short), LLM_DEVID(llama_layers.back()));
         if (debug_prefill) ALOGI("post stage h2d done");
-        llama_post.inference();
+        const int post_ret = llama_post.inference();
+        if (post_ret != 0)
+        {
+            ALOGE("post stage inference failed: 0x%x; resetting KV cache", post_ret);
+            set_last_error("模型推理失败，请重新尝试。");
+            ResetKVCache();
+            return final_out;
+        }
         if (debug_prefill) ALOGI("post stage inference done");
         auto &t_out = llama_post.get_output("output");
         llm_d2h(t_out.pVirAddr, LLM_RADDR(t_out), t_out.nSize, llama_post.get_devid());
@@ -727,6 +756,8 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
         if (next_token < 0 || next_token >= _attr.tokens_embed_num)
         {
             ALOGE("first decode token out of range: token=%d vocab=%d", next_token, _attr.tokens_embed_num);
+            set_last_error("模型推理失败，请重新尝试。");
+            ResetKVCache();
             return final_out;
         }
         b_hit_eos = tokenizer->is_stop(next_token);
@@ -926,21 +957,55 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
                         std::min((size_t)t_per_layer->nSize, (size_t)per_layer_hidden * sizeof(unsigned short)),
                         devid);
             }
-            if (!ensure_layer_loaded(m)) return final_out;
-            const bool kv_direct = !is_linear_layer(m) && shared_src < 0 &&
-                                   decode_kv_bind_slot(m, layer_decode_grpid, kv_slot);
+            if (!ensure_layer_loaded(m))
+            {
+                decode_io_share_end();
+                if (get_last_error().empty()) set_last_error("模型加载失败，请重新尝试。");
+                ResetKVCache();
+                return final_out;
+            }
+            bool kv_direct = !is_linear_layer(m) && shared_src < 0 &&
+                             decode_kv_bind_slot(m, layer_decode_grpid, kv_slot);
+            int infer_ret = 0;
             if (step_used_async && kv_direct)
             {
-                lyr.layer.inference_async(layer_decode_grpid, decode_async_stream);
+                infer_ret = lyr.layer.inference_async(layer_decode_grpid, decode_async_stream);
             }
             else
             {
                 if (step_used_async)
                 {
-                    axcl_SynchronizeStream(decode_async_stream, decode_async_devid);
+                    const int sync_ret = axcl_SynchronizeStream(decode_async_stream, decode_async_devid);
                     step_used_async = false;
+                    if (sync_ret != 0)
+                    {
+                        ALOGE("decode stream sync failed before layer %d gid=%d: 0x%x; aborting decode",
+                              m, layer_decode_grpid, sync_ret);
+                        decode_io_share_end();
+                        set_last_error("模型推理失败，请重新尝试。");
+                        ResetKVCache();
+                        return final_out;
+                    }
                 }
-                lyr.layer.inference(layer_decode_grpid);
+                infer_ret = lyr.layer.inference(layer_decode_grpid);
+                if (infer_ret != 0 && kv_direct)
+                {
+                    ALOGW("decode layer %d gid=%d failed with kv_direct=1 (0x%x); restoring KV outputs and falling back to KV copy path",
+                          m, layer_decode_grpid, infer_ret);
+                    for (int k = 0; k < _attr.axmodel_num; ++k) decode_kv_restore_outputs(k);
+                    decode_kv_direct_ = false;
+                    decode_kv_direct_blocked_ = true;
+                    kv_direct = false;
+                    infer_ret = lyr.layer.inference(layer_decode_grpid);
+                }
+            }
+            if (infer_ret != 0)
+            {
+                ALOGE("decode layer %d gid=%d inference failed: 0x%x; aborting decode", m, layer_decode_grpid, infer_ret);
+                decode_io_share_end();
+                set_last_error("模型推理失败，请重新尝试。");
+                ResetKVCache();
+                return final_out;
             }
             if (is_linear_layer(m))
             {
@@ -1028,15 +1093,26 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
                 }
             }
         }
+        if (b_stop.load(std::memory_order_relaxed)) { last_finish_reason_ = "abort"; break; }
         if (use_sparse_full_cache_mask()) mark_full_cache_slot((int)kv_slot);
+        int post_ret = 0;
         if (step_used_async)
         {
-            llama_post.inference_async(0, decode_async_stream);
-            axcl_SynchronizeStream(decode_async_stream, decode_async_devid);
+            post_ret = llama_post.inference_async(0, decode_async_stream);
+            if (post_ret == 0)
+                post_ret = axcl_SynchronizeStream(decode_async_stream, decode_async_devid);
         }
         else
         {
-            llama_post.inference();
+            post_ret = llama_post.inference();
+        }
+        if (post_ret != 0)
+        {
+            ALOGE("decode post inference failed at kv_slot=%u: 0x%x; aborting decode", kv_slot, post_ret);
+            decode_io_share_end();
+            set_last_error("模型推理失败，请重新尝试。");
+            ResetKVCache();
+            return final_out;
         }
         {
             auto &t_out = llama_post.get_output("output"); llm_d2h(t_out.pVirAddr, LLM_RADDR(t_out), t_out.nSize, llama_post.get_devid());
@@ -1158,10 +1234,35 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
             if (decode_profile_enabled)
                 decode_profile.prep_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(DecodeClock::now() - prep_t0).count();
             const auto infer_t0 = decode_profile_enabled ? DecodeClock::now() : DecodeClock::time_point{};
-            if (!ensure_layer_loaded(m)) return final_out;
-            const bool kv_direct = !is_linear_layer(m) && shared_src < 0 &&
-                                   decode_kv_bind_slot(m, layer_decode_grpid, kv_slot);
-            lyr.layer.inference(layer_decode_grpid);
+            if (!ensure_layer_loaded(m))
+            {
+                decode_io_share_end();
+                if (get_last_error().empty()) set_last_error("模型加载失败，请重新尝试。");
+                ResetKVCache();
+                return final_out;
+            }
+            bool kv_direct = !is_linear_layer(m) && shared_src < 0 &&
+                             decode_kv_bind_slot(m, layer_decode_grpid, kv_slot);
+            int infer_ret = lyr.layer.inference(layer_decode_grpid);
+            if (infer_ret != 0 && kv_direct)
+            {
+                ALOGW("decode layer %d gid=%d failed with kv_direct=1 (0x%x); restoring KV outputs and falling back to KV copy path",
+                      m, layer_decode_grpid, infer_ret);
+                decode_kv_invalidate_direct_written();
+                for (int k = 0; k < _attr.axmodel_num; ++k) decode_kv_restore_outputs(k);
+                decode_kv_direct_ = false;
+                decode_kv_direct_blocked_ = true;
+                kv_direct = false;
+                infer_ret = lyr.layer.inference(layer_decode_grpid);
+            }
+            if (infer_ret != 0)
+            {
+                ALOGE("decode layer %d gid=%d inference failed: 0x%x; aborting decode", m, layer_decode_grpid, infer_ret);
+                decode_io_share_end();
+                set_last_error("模型推理失败，请重新尝试。");
+                ResetKVCache();
+                return final_out;
+            }
             if (decode_profile_enabled)
                 decode_profile.inference_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(DecodeClock::now() - infer_t0).count();
             const auto out_t0 = decode_profile_enabled ? DecodeClock::now() : DecodeClock::time_point{};
@@ -1237,6 +1338,7 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
             if (decode_profile_enabled)
                 decode_profile.outcopy_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(DecodeClock::now() - out_t0).count();
         }
+        if (b_stop.load(std::memory_order_relaxed)) { last_finish_reason_ = "abort"; break; }
         if (use_sparse_full_cache_mask()) mark_full_cache_slot((int)kv_slot);
         const auto post_t0 = decode_profile_enabled ? DecodeClock::now() : DecodeClock::time_point{};
         if (!decode_io_post_saved_)
@@ -1252,7 +1354,16 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
             AX_SYS_MinvalidateCache((AX_U64)last_out.phyAddr, last_out.pVirAddr, (AX_U32)last_out.nSize);
             dump_hidden_trace("post_input_hidden", (int)token_ids.size(), (const unsigned short *)last_out.pVirAddr, _attr.tokens_embed_size);
         }
-        llama_post.inference(); auto &t_out = llama_post.get_output("output");
+        const int post_ret = llama_post.inference();
+        if (post_ret != 0)
+        {
+            ALOGE("decode post inference failed at kv_slot=%u: 0x%x; aborting decode", kv_slot, post_ret);
+            decode_io_share_end();
+            set_last_error("模型推理失败，请重新尝试。");
+            ResetKVCache();
+            return final_out;
+        }
+        auto &t_out = llama_post.get_output("output");
         unsigned short *post_out = (unsigned short *)t_out.pVirAddr; next_token = post_process(postprocess, post_out, _attr.tokens_embed_num, token_ids, nullptr);
         dump_decode_trace((int)token_ids.size(), post_out, _attr.tokens_embed_num, next_token);
         if (decode_profile_enabled)
@@ -1805,27 +1916,45 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
         }
         if (!new_tokens.empty())
         {
-            // Identical re-query: the reused prefix is the whole previous input minus one
-            // token. Chunk-align + cap it to the prefill history capacity so it fits a
-            // single prefill group and can be reused (otherwise SetKVCache would fail and
-            // fall back to a full recompute). Linear models keep the exact value and rely
-            // on the fallback (their state is snapshotted, not chunk-addressable).
-            int keep = (int)new_tokens.size() - 1;
-            if (!has_linear_attention_layers())
+            // Identical re-query: only reuse up to the actually valid KV length
+            // (`precompute_len`). If `precompute_len == 0` (e.g. previous run
+            // failed or KV was cleared), `keep` is 0 and we perform a full
+            // prefill instead of reusing uninitialized KV.
+            const int prev_kv_before = precompute_len;
+            const int keep = axllm::compute_identical_requery_keep((int)new_tokens.size(),
+                                                                   precompute_len,
+                                                                   has_linear_attention_layers(),
+                                                                   _attr.prefill_token_num,
+                                                                   max_prefill_history_cap());
+            if (keep <= 0)
             {
-                const int step = std::max(1, _attr.prefill_token_num);
-                const int maxh = max_prefill_history_cap();
-                if (maxh > 0 && keep > maxh) keep = maxh;
-                keep = (keep / step) * step;
-                if (keep < 0) keep = 0;
+                ResetKVCache();
+                precompute_len = 0;
+                offset = 0;
+                tokens_diff = new_tokens;
+                ALOGI("identical re-query: no reusable KV (prev_kv=%d); recompute full prompt=%zu",
+                      prev_kv_before, tokens_diff.size());
             }
-            precompute_len = keep;
-            offset = keep;
-            tokens_diff.assign(new_tokens.begin() + keep, new_tokens.end());
-            if ((int)last_tokens_ids.size() > keep) last_tokens_ids.resize((size_t)keep);
-            ALOGI("identical re-query: reuse KV prefix tokens=%d recompute_suffix=%zu", keep, tokens_diff.size());
+            else
+            {
+                precompute_len = keep;
+                offset = keep;
+                tokens_diff.assign(new_tokens.begin() + keep, new_tokens.end());
+                if ((int)last_tokens_ids.size() > keep) last_tokens_ids.resize((size_t)keep);
+                ALOGI("identical re-query: reuse KV prefix tokens=%d (prev_kv=%d) recompute_suffix=%zu",
+                      keep, prev_kv_before, tokens_diff.size());
+            }
         }
         else { ResetKVCache(); precompute_len = 0; }
+    }
+    if (!not_append && axllm::should_reset_empty_kv_prefix(offset, precompute_len))
+    {
+        ALOGW("KV cache is empty (precompute_len=%d) despite token prefix offset=%d; recompute full history",
+              precompute_len,
+              offset);
+        ResetKVCache();
+        tokens_diff = new_tokens;
+        offset = 0;
     }
     if (!not_append && offset != precompute_len && precompute_len > 0)
     {
@@ -1925,6 +2054,19 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
     run_input_token_ids = tokens_diff;
     auto reply = Run(out_embed, output_max_token);
     run_input_token_ids.clear();
+    if (!get_last_error().empty() || (b_stop.load(std::memory_order_relaxed) && precompute_len == 0))
+    {
+        ALOGW("Run(embed) failed or aborted before valid KV (err='%s' precompute_len=%d); invalidating KV state and active slot",
+              get_last_error().c_str(),
+              precompute_len);
+        ResetKVCache();
+        has_vision_state = false;
+        vision_state = {};
+        kv_mgr_.save_active_kv_slot();
+        if (normalized_media_inputs)
+            *normalized_media_inputs = effective_media_inputs;
+        return history;
+    }
     if (!response_prefix.empty())
     {
         reply = response_prefix + reply;

@@ -3209,14 +3209,12 @@ int run_server_mode(const ModelConfig &config, int port)
                 const bool prompt_opens_think = request_thinking_mode == ThinkingMode::Think;
 
                 if (req.stream) {
-                    bool streamed_any = false;
                     const bool emit_thinking_markup = !split_reasoning && should_emit_thinking_markup(request_thinking_mode);
                     bool thinking_open_emitted = false;
                     std::string streamed_text;
                     ReasoningSplitter splitter(prompt_opens_think);
-                    auto push_delta = [provider, model_id = req.model, &streamed_any](const std::string &text, bool reasoning) {
+                    auto push_delta = [provider, model_id = req.model](const std::string &text, bool reasoning) {
                         if (text.empty()) return;
-                        streamed_any = true;
                         auto chunk = openai_api::OutputChunk::TextDelta(reasoning ? std::string() : text, model_id);
                         if (reasoning) chunk.obj["reasoning_content"] = text;
                         provider->push(chunk);
@@ -3265,37 +3263,33 @@ int run_server_mode(const ModelConfig &config, int port)
                     if (!media_inputs.empty()) llm.Run(history, media_inputs, output_max_tokens);
                     else llm.Run(history, output_max_tokens);
                     llm.getAttr()->runing_callback = nullptr;
-                    nlohmann::json stream_tool_calls = nlohmann::json::array();
-                    if (provider->is_writable()) {
-                        emit(stop_filter.flush());
-                        if (split_reasoning) {
-                            auto parts = splitter.flush();
-                            push_delta(parts.reasoning, true);
-                            push_content(parts.content);
-                        }
-                        if (tools_active) {
-                            push_delta(tool_filter.flush(), false);
-                            if (tool_filter.capturing()) {
-                                stream_tool_calls = parse_tool_calls_from_text(tool_filter.captured());
-                                if (stream_tool_calls.empty()) push_delta(tool_filter.captured(), false); // not a valid call: plain text
-                            }
-                        }
-                    }
-                    if (!stream_tool_calls.empty()) {
-                        auto d = openai_api::OutputChunk::TextDelta("", req.model);
-                        d.obj["tool_calls"] = stream_tool_calls;
-                        provider->push(d);
-                        streamed_any = true;
-                    }
                     const std::string llm_error = llm.GetLastError();
                     if (!llm_error.empty()) {
                         ALOGW("Returning user-facing chat error: %s", llm_error.c_str());
                         llm.ResetKVCache();
-                        if (!streamed_any) {
-                            provider->push(openai_api::OutputChunk::Error("model_error", llm_error));
+                        provider->push(openai_api::OutputChunk::Error("model_error", llm_error));
+                    } else {
+                        nlohmann::json stream_tool_calls = nlohmann::json::array();
+                        if (provider->is_writable()) {
+                            emit(stop_filter.flush());
+                            if (split_reasoning) {
+                                auto parts = splitter.flush();
+                                push_delta(parts.reasoning, true);
+                                push_content(parts.content);
+                            }
+                            if (tools_active) {
+                                push_delta(tool_filter.flush(), false);
+                                if (tool_filter.capturing()) {
+                                    stream_tool_calls = parse_tool_calls_from_text(tool_filter.captured());
+                                    if (stream_tool_calls.empty()) push_delta(tool_filter.captured(), false); // not a valid call: plain text
+                                }
+                            }
                         }
-                    }
-                    if (streamed_any || llm_error.empty()) {
+                        if (!stream_tool_calls.empty()) {
+                            auto d = openai_api::OutputChunk::TextDelta("", req.model);
+                            d.obj["tool_calls"] = stream_tool_calls;
+                            provider->push(d);
+                        }
                         if (emit_thinking_markup && thinking_open_emitted && !has_thinking_close_tag(streamed_text))
                         {
                             provider->push(openai_api::OutputChunk::TextDelta("\n</think>", req.model));

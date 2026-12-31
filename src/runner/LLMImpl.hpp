@@ -39,6 +39,7 @@
 #include "KvSlotSelect.hpp"
 #include "MemGuard.hpp"
 #include "KvSlotManager.hpp"
+#include "KvReusePolicy.hpp"
 #include "MediaHistory.hpp"
 
 #include "LLMLayer.hpp"
@@ -502,8 +503,10 @@ struct LLM::Impl : public IKvSlotHost {
     //
     // Bindings and sync flags are restored on decode exit (RAII guard) and in
     // Deinit(), because each runner's deinit() frees its own tensors by address.
-    // AXLLM_DECODE_IO_SHARE=0 disables IO sharing; AXLLM_DECODE_KV_DIRECT=0
-    // disables direct KV writes; AXLLM_LEGACY_FULL_SYNC=1 keeps full auto-sync.
+    // AXLLM_DECODE_IO_SHARE=0 disables IO sharing; AXLLM_DECODE_KV_DIRECT=0/1
+    // controls direct KV writes (default OFF on AXCL since AXCL Host API lacks
+    // AX_ENGINE_IO_FLAG_ALLOW_INPLACE; default ON on AX650 on-chip);
+    // AXLLM_LEGACY_FULL_SYNC=1 keeps full auto-sync.
     struct DecodeIoBinding
     {
         int layer;
@@ -517,6 +520,7 @@ struct LLM::Impl : public IKvSlotHost {
     std::vector<unsigned char> decode_io_owns_indices_; // 1: layer uploads its own "indices"
     std::vector<unsigned char> decode_io_owns_mask_;    // 1: layer uploads its own "mask"
     bool decode_kv_direct_ = false;
+    bool decode_kv_direct_blocked_ = false; // latched if device rejects in-place KV IO at runtime
     std::vector<int> decode_kv_redirected_gid_; // per layer: decode group whose outputs are re-pointed, -1 = none
     bool decode_io_post_saved_ = false;
     DecodeIoBinding decode_io_post_binding_{};
@@ -604,7 +608,15 @@ struct LLM::Impl : public IKvSlotHost {
         decode_kv_redirected_gid_.assign((size_t)std::max(0, n), -1);
         if (!decode_io_share_allowed()) return;
         const char *kv_env = std::getenv("AXLLM_DECODE_KV_DIRECT");
-        decode_kv_direct_ = !(kv_env && kv_env[0] == '0');
+#ifdef USE_AXCL
+        decode_kv_direct_ = axllm::resolve_decode_kv_direct_enabled(true, kv_env, decode_kv_direct_blocked_);
+        if (decode_kv_direct_)
+        {
+            ALOGW("AXLLM_DECODE_KV_DIRECT=1 explicitly enabled on AXCL; will fall back to KV copy if device rejects in-place IO");
+        }
+#else
+        decode_kv_direct_ = axllm::resolve_decode_kv_direct_enabled(false, kv_env, decode_kv_direct_blocked_);
+#endif
 
         for (int m = 1; m < n; ++m)
         {
@@ -696,8 +708,8 @@ struct LLM::Impl : public IKvSlotHost {
             decode_io_fast_sync_active_ = true;
         }
 #endif
-        ALOGI("decode io share: %zu layer bindings + post=%d redirected (sub_layers=%d)",
-              decode_io_saved_.size(), decode_io_post_saved_ ? 1 : 0, sub_layers_);
+        ALOGI("decode io share: %zu layer bindings + post=%d redirected (sub_layers=%d kv_direct=%d)",
+              decode_io_saved_.size(), decode_io_post_saved_ ? 1 : 0, sub_layers_, decode_kv_direct_ ? 1 : 0);
     }
 
     void decode_kv_restore_outputs(int layer_idx)

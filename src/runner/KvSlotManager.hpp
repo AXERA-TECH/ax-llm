@@ -217,8 +217,16 @@ public:
         auto &s = kv_slots_[(size_t)kv_active_slot_idx_];
         host_.slot_capture_decode_state(s);
         s.used = (host_.slot_precompute_len() > 0) || !s.last_tokens_ids.empty();
-        if (kv_slot_location_ == KvSlotLocation::Host && s.used)
-            host_dump_active_kv();
+        if (kv_slot_location_ == KvSlotLocation::Host)
+        {
+            if (s.used)
+                host_dump_active_kv();
+            else
+            {
+                s.host_k.clear();
+                s.host_v.clear();
+            }
+        }
     }
 
 private:
